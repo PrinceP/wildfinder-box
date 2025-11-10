@@ -1,8 +1,14 @@
+import contextlib
 import logging
 import os
+import queue
+import shutil
 import signal
+import subprocess
+import tempfile
 import threading
-from typing import Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Dict, List, Optional, Set, Tuple
 
 import cv2
 import gi
@@ -11,11 +17,21 @@ import numpy as np
 os.environ.setdefault("XDG_RUNTIME_DIR", "/run/user/1000/")
 os.environ.setdefault("WAYLAND_DISPLAY", "wayland-1")
 os.environ.setdefault("DISPLAY", ":0")
+os.environ.setdefault("WF_SPEECH_PROVIDER", "gtts")
+os.environ.setdefault("WF_SPEECH_GTTTS_LANG", "en")
+os.environ.setdefault("WF_SPEECH_GTTTS_TLD", "com")
+os.environ.setdefault("WF_SPEECH_GTTTS_SLOW", "false")
 
 gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
 from edge_impulse_linux.image import ImageImpulseRunner
 from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
+
+try:
+    from gtts import gTTS  # type: ignore
+except ImportError:  # pragma: no cover - optional dependency
+    gTTS = None
 
 MODEL_FILE = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
@@ -48,6 +64,13 @@ DETECTION_COLORS: Dict[str, Tuple[int, int, int]] = {
     "tiger": (255, 140, 0),
     "tortoise": (0, 128, 128),
 }
+
+SPEECH_PROVIDER = os.getenv("WF_SPEECH_PROVIDER", "gtts")
+SPEECH_GTTS_LANG = os.getenv("WF_SPEECH_GTTTS_LANG", "en")
+SPEECH_GTTS_TLD = os.getenv("WF_SPEECH_GTTTS_TLD", "com")
+SPEECH_GTTS_SLOW = os.getenv("WF_SPEECH_GTTTS_SLOW", "").lower() in {"1", "true", "yes"}
+SPEECH_AUDIO_BACKEND = os.getenv("WF_SPEECH_AUDIO_BACKEND", "stdout")
+SPEECH_ALSA_DEVICE = os.getenv("WF_SPEECH_ALSA_DEVICE")
 
 logger = logging.getLogger(__name__)
 
@@ -150,6 +173,438 @@ def overlay_detections(frame_rgb: np.ndarray, boxes: List[dict]) -> np.ndarray:
     return cv2.cvtColor(display_bgr, cv2.COLOR_BGR2RGB)
 
 
+class SpeechClient:
+    def __init__(
+        self,
+        voice: Optional[str] = None,
+        speed: Optional[int] = None,
+        audio_backend: str = "auto",
+        alsa_device: Optional[str] = None,
+        max_failures: int = 3,
+        provider: str = "espeak_ng",
+        gtts_lang: str = "en",
+        gtts_tld: str = "com",
+        gtts_slow: bool = False,
+    ):
+        self._queue: "queue.Queue[Optional[str]]" = queue.Queue()
+        self._voice = voice
+        self._speed = speed
+        self._stop_event = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="SpeechClient", daemon=True)
+        self._audio_backend = audio_backend
+        self._aplay_path = shutil.which("aplay")
+        self._alsa_devices_to_try: List[str] = (
+            [alsa_device]
+            if alsa_device
+            else [
+                "plughw:qcs6490rubikpi3,0",
+                "plughw:qcs6490rubikpi3,1",
+                "hw:qcs6490rubikpi3,0",
+                "hw:qcs6490rubikpi3,1",
+                "sysdefault:CARD=qcs6490rubikpi3",
+                "sysdefault",
+                "default_playback",
+                "default",
+            ]
+        )
+        self._aplay_env = self._build_aplay_env()
+        self._max_failures = max(1, max_failures)
+        self._consecutive_failures = 0
+        self._disabled = False
+        self._disable_reason: Optional[str] = None
+        self._provider = provider.lower()
+        self._gtts_lang = gtts_lang
+        self._gtts_tld = gtts_tld
+        self._gtts_slow = gtts_slow
+        self._mp3_player = self._find_mp3_player()
+
+        if self._provider == "gtts":
+            if gTTS is None:
+                logger.warning(
+                    "gTTS provider requested but package 'gtts' is not installed. Falling back to eSpeak-NG."
+                )
+                self._provider = "espeak_ng"
+            elif not self._mp3_player:
+                logger.warning(
+                    "gTTS provider requested but no MP3 playback command (mpg123, ffplay, cvlc, or mplayer) was found. Falling back to eSpeak-NG."
+                )
+                self._provider = "espeak_ng"
+
+        self._thread.start()
+
+    def speak(self, text: Optional[str]):
+        if not text or self._disabled:
+            return
+        self._queue.put(str(text))
+
+    def stop(self):
+        if self._stop_event.is_set():
+            return
+        self._stop_event.set()
+        self._queue.put(None)
+        self._thread.join(timeout=1.0)
+
+    def _run(self):
+        while True:
+            text = self._queue.get()
+            if text is None or self._stop_event.is_set():
+                break
+
+            if self._disabled:
+                continue
+
+            handled = False
+            try:
+                handled = self._speak(text)
+            except FileNotFoundError:
+                logger.error(
+                    "espeak-ng command not found. Install it with 'sudo apt install espeak-ng'."
+                )
+                break
+            except Exception:
+                logger.exception("Unexpected error invoking text-to-speech.")
+
+            if handled:
+                self._consecutive_failures = 0
+            else:
+                self._consecutive_failures += 1
+                if self._consecutive_failures >= self._max_failures:
+                    reason = (
+                        "Disabling speech after repeated playback failures. "
+                        "Check audio output (PulseAudio/ALSA)."
+                    )
+                    logger.error(reason)
+                    self._disable(reason)
+
+            if not handled:
+                logger.warning("Unable to play speech for text: %s", text)
+
+        # Drain any remaining messages to unblock producers.
+        while not self._queue.empty():
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+
+    def _speak(self, text: str) -> bool:
+        if self._provider == "gtts":
+            if self._speak_via_gtts(text):
+                return True
+            logger.warning("gTTS playback failed; attempting fallback text-to-speech pipeline.")
+
+        return self._speak_with_espeak(text)
+
+    def _speak_with_espeak(self, text: str) -> bool:
+        backend = self._audio_backend.lower()
+
+        if backend == "auto":
+            if self._has_pulse() and self._speak_via_espeak(text, "pulse"):
+                return True
+            if self._aplay_path and self._speak_via_aplay(text):
+                return True
+            return self._speak_via_espeak(text, "alsa")
+
+        if backend == "pulse":
+            return self._speak_via_espeak(text, "pulse")
+
+        if backend == "alsa":
+            if self._aplay_path and self._speak_via_aplay(text):
+                return True
+            return self._speak_via_espeak(text, "alsa")
+
+        if backend == "stdout":
+            if not self._aplay_path:
+                logger.error("Cannot use stdout backend: 'aplay' command not available.")
+                return False
+            return self._speak_via_aplay(text)
+
+        logger.warning("Unknown audio backend '%s'; no speech played.", backend)
+        return False
+
+    def _speak_via_gtts(self, text: str) -> bool:
+        if gTTS is None:
+            logger.error("gTTS provider requested but package is not installed.")
+            return False
+
+        if not text.strip():
+            return False
+
+        if not self._mp3_player:
+            logger.error(
+                "gTTS playback requested but no MP3 playback command (mpg123, ffplay, cvlc, or mplayer) was found."
+            )
+            return False
+
+        try:
+            tts = gTTS(text=text, lang=self._gtts_lang, tld=self._gtts_tld, slow=self._gtts_slow)
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.exception("Failed to synthesize speech via gTTS.")
+            return False
+
+        tmp_path: Optional[str] = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp_file:
+                tmp_path = tmp_file.name
+                tts.write_to_fp(tmp_file)
+                tmp_file.flush()
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.exception("Failed to write gTTS audio stream to a temporary file.")
+            if tmp_path:
+                with contextlib.suppress(Exception):
+                    os.unlink(tmp_path)
+            return False
+
+        decoder_cmd = self._build_mp3_decoder_command(tmp_path)
+        if decoder_cmd and self._aplay_path:
+            if self._play_pcm_stream(decoder_cmd):
+                with contextlib.suppress(Exception):
+                    os.unlink(tmp_path)
+                return True
+            logger.error("Failed to play gTTS audio via ALSA pipeline.")
+
+        if self._mp3_player:
+            command = [self._mp3_player[0], *self._mp3_player[1:], tmp_path]
+
+            try:
+                subprocess.run(
+                    command,
+                    check=True,
+                    env=self._aplay_env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                return True
+            except subprocess.CalledProcessError as exc:
+                logger.error("MP3 playback command failed: %s", exc)
+            except FileNotFoundError:
+                logger.error("MP3 playback command not found: %s", command[0])
+            except Exception:  # pylint: disable=broad-exception-caught
+                logger.exception("Unexpected error running MP3 playback command.")
+            finally:
+                if tmp_path:
+                    with contextlib.suppress(Exception):
+                        os.unlink(tmp_path)
+        else:
+            logger.error(
+                "No MP3 playback command available for gTTS audio. Install ffmpeg, sox, mpg123, or mplayer."
+            )
+
+        if tmp_path:
+            with contextlib.suppress(Exception):
+                os.unlink(tmp_path)
+
+        return False
+
+    def _play_pcm_stream(self, command: List[str], env: Optional[dict] = None) -> bool:
+        if not self._aplay_path:
+            logger.error("aplay not found; unable to use ALSA playback.")
+            return False
+
+        base_env = self._aplay_env.copy()
+        if env:
+            base_env.update(env)
+
+        for device in self._alsa_devices_to_try:
+            try:
+                with subprocess.Popen(
+                    command,
+                    stdout=subprocess.PIPE,
+                    env=base_env,
+                    stderr=subprocess.DEVNULL,
+                ) as espeak_proc:
+                    if espeak_proc.stdout is None:
+                        logger.error("Failed to capture audio stream from command: %s", command[0])
+                        espeak_proc.terminate()
+                        return False
+
+                    aplay_cmd = [self._aplay_path, "-q"]
+                    if device:
+                        aplay_cmd.extend(["-D", device])
+
+                    with subprocess.Popen(
+                        aplay_cmd,
+                        stdin=espeak_proc.stdout,
+                        env=base_env,
+                        stderr=subprocess.DEVNULL,
+                    ) as aplay_proc:
+                        espeak_proc.stdout.close()
+                        espeak_proc.wait()
+                        aplay_proc.wait()
+
+                        success = espeak_proc.returncode == 0 and aplay_proc.returncode == 0
+                        if success:
+                            if device != "default":
+                                logger.debug("Speech played via ALSA device '%s'.", device)
+                            return True
+
+                        logger.error(
+                            "Audio pipeline failed for device '%s' (source=%s, aplay=%s)",
+                            device,
+                            espeak_proc.returncode,
+                            aplay_proc.returncode,
+                        )
+
+            except FileNotFoundError:
+                raise
+            except Exception:
+                logger.exception(
+                    "Failed to route speech audio via ALSA/aplay device '%s'.", device
+                )
+
+        logger.warning("All ALSA devices failed for speech playback.")
+        return False
+
+    def _speak_via_espeak(self, text: str, output_mode: str) -> bool:
+        command = ["espeak-ng"]
+        if self._voice:
+            command.extend(["-v", self._voice])
+        if self._speed:
+            command.extend(["-s", str(self._speed)])
+        command.append(text)
+
+        try:
+            subprocess.run(command, check=True, env=self._espeak_env(output_mode))
+            return True
+        except subprocess.CalledProcessError as exc:
+            logger.error("espeak-ng exited with error: %s", exc)
+        except FileNotFoundError:
+            raise
+        except Exception:
+            logger.exception("Unexpected error invoking espeak-ng directly.")
+
+        return False
+
+    def _speak_via_aplay(self, text: str) -> bool:
+        command = ["espeak-ng", "--stdout"]
+        if self._voice:
+            command.extend(["-v", self._voice])
+        if self._speed:
+            command.extend(["-s", str(self._speed)])
+        command.append(text)
+
+        return self._play_pcm_stream(command, env=self._espeak_env("stdout"))
+
+    def _espeak_env(self, output_mode: str) -> dict:
+        env = os.environ.copy()
+        if "XDG_RUNTIME_DIR" not in env:
+            env["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"  # noqa: PTH109
+        env["ESPEAKNG_AUDIO_OUTPUT"] = output_mode
+
+        if output_mode == "pulse":
+            runtime_dir = env["XDG_RUNTIME_DIR"]
+            env["PULSE_RUNTIME_PATH"] = os.path.join(runtime_dir, "pulse")
+        else:
+            env.pop("PULSE_RUNTIME_PATH", None)
+            env.pop("PULSE_SERVER", None)
+
+        return env
+
+    def _build_aplay_env(self) -> dict:
+        env = os.environ.copy()
+        env.pop("PULSE_RUNTIME_PATH", None)
+        env.pop("PULSE_SERVER", None)
+        env.pop("PULSE_LATENCY_MSEC", None)
+        temp_runtime = Path(tempfile.gettempdir()) / "wildfinder-pulse-runtime"
+        try:
+            temp_runtime.mkdir(parents=True, exist_ok=True)
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.debug("Unable to create temporary PulseAudio runtime directory.", exc_info=True)
+        env["PULSE_RUNTIME_PATH"] = str(temp_runtime)
+        env["PULSE_SERVER"] = os.path.join(str(temp_runtime), "native")
+        env["XDG_RUNTIME_DIR"] = str(temp_runtime)
+        return env
+
+    def _find_mp3_player(self) -> Optional[List[str]]:
+        candidates = [
+            ("mpg123", ["-q"]),
+            ("ffplay", ["-nodisp", "-autoexit", "-loglevel", "warning"]),
+            ("cvlc", ["--play-and-exit", "--intf", "dummy"]),
+            ("mplayer", ["-really-quiet"]),
+        ]
+
+        for binary, args in candidates:
+            path = shutil.which(binary)
+            if path:
+                return [path, *args]
+
+        return None
+
+    def _build_mp3_decoder_command(self, mp3_path: str) -> Optional[List[str]]:
+        ffmpeg_path = shutil.which("ffmpeg")
+        if ffmpeg_path:
+            return [
+                ffmpeg_path,
+                "-loglevel",
+                "error",
+                "-i",
+                mp3_path,
+                "-f",
+                "wav",
+                "-",
+            ]
+
+        sox_path = shutil.which("sox")
+        if sox_path:
+            return [
+                sox_path,
+                mp3_path,
+                "-t",
+                "wav",
+                "-",
+            ]
+
+        mpg123_path = shutil.which("mpg123")
+        if mpg123_path:
+            return [
+                mpg123_path,
+                "-q",
+                "-w",
+                "-",
+                mp3_path,
+            ]
+
+        madplay_path = shutil.which("madplay")
+        if madplay_path:
+            return [
+                madplay_path,
+                "-q",
+                "-o",
+                "wave:-",
+                mp3_path,
+            ]
+
+        return None
+
+    def _disable(self, reason: str):
+        self._disabled = True
+        self._disable_reason = reason
+        self._consecutive_failures = 0
+        while not self._queue.empty():
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+
+    @property
+    def disable_reason(self) -> Optional[str]:
+        return self._disable_reason
+
+    @property
+    def is_active(self) -> bool:
+        return not self._disabled
+
+    @property
+    def provider(self) -> str:
+        return self._provider
+
+    def _has_pulse(self) -> bool:
+        runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+        if not runtime_dir:
+            runtime_dir = f"/run/user/{os.getuid()}"  # noqa: PTH109
+        native_socket = os.path.join(runtime_dir, "pulse", "native")
+        return os.path.exists(native_socket)
+
+
 class InferenceWorker(threading.Thread):
     def __init__(
         self,
@@ -242,6 +697,34 @@ class DetectionWindow(Gtk.Window):
             0,
             None,
         )
+        self._last_spoken_message: Optional[str] = None
+        self._speech_warning_shown = False
+        self._spoken_labels_session: Set[str] = set()
+        try:
+            self.speech_client: Optional[SpeechClient] = SpeechClient(
+                speed=160,
+                audio_backend=SPEECH_AUDIO_BACKEND,
+                alsa_device=SPEECH_ALSA_DEVICE,
+                provider=SPEECH_PROVIDER,
+                gtts_lang=SPEECH_GTTS_LANG,
+                gtts_tld=SPEECH_GTTS_TLD,
+                gtts_slow=SPEECH_GTTS_SLOW,
+            )
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.exception("Failed to initialize speech client.")
+            self.speech_client = None
+        else:
+            if self.speech_client and self.speech_client.provider == "gtts":
+                logger.info(
+                    "Using gTTS speech provider (lang=%s, tld=%s).",
+                    SPEECH_GTTS_LANG,
+                    SPEECH_GTTS_TLD,
+                )
+            elif self.speech_client:
+                logger.info(
+                    "Using eSpeak-NG speech provider with audio backend '%s'.",
+                    SPEECH_AUDIO_BACKEND,
+                )
 
         self._build_ui()
         self._initialize_runner()
@@ -367,6 +850,7 @@ class DetectionWindow(Gtk.Window):
         self.video_area.queue_draw()
 
         self._render_detection_list(boxes)
+        self._announce_detections(boxes)
 
         if inference_time_ms:
             self.inference_time_label.set_markup(
@@ -409,6 +893,55 @@ class DetectionWindow(Gtk.Window):
                 self.detections_container.pack_start(detection_label, False, False, 0)
 
         self.detections_container.show_all()
+
+    def _announce_detections(self, boxes: List[dict]):
+        if not boxes:
+            self._last_spoken_message = None
+            self._spoken_labels_session.clear()
+            return
+
+        if (
+            self.speech_client
+            and not self._speech_warning_shown
+            and self.speech_client.disable_reason
+        ):
+            self._speech_warning_shown = True
+            reason = GLib.markup_escape_text(self.speech_client.disable_reason)
+            logger.warning("Speech disabled: %s", self.speech_client.disable_reason)
+            self.status_label.set_markup(
+                f"<span size='14000' color='#b8860b'>Camera running. Speech disabled: {reason}</span>"
+            )
+
+        if not self.speech_client or not self.speech_client.is_active:
+            return
+
+        candidate_boxes = [
+            box
+            for box in boxes
+            if box.get("label") and box.get("label") not in self._spoken_labels_session
+        ]
+        if not candidate_boxes:
+            return
+
+        top_box = max(candidate_boxes, key=lambda box: float(box.get("value", 0.0)))
+        label = top_box.get("label", "unknown")
+        score_percent = max(0, int(round(float(top_box.get("value", 0.0)) * 100.0)))
+
+        if score_percent == 0:
+            return
+
+        self._spoken_labels_session.add(label)
+        message = f"{label} detected at {score_percent} percent."
+        self._last_spoken_message = message
+        self.speech_client.speak(message)
+
+        if self.speech_client.disable_reason and not self._speech_warning_shown:
+            self._speech_warning_shown = True
+            reason = GLib.markup_escape_text(self.speech_client.disable_reason)
+            logger.warning("Speech disabled: %s", self.speech_client.disable_reason)
+            self.status_label.set_markup(
+                f"<span size='14000' color='#b8860b'>Camera running. Speech disabled: {reason}</span>"
+            )
 
     def _on_video_draw(self, widget: Gtk.Widget, cr):
         allocation = widget.get_allocation()
@@ -471,6 +1004,8 @@ class DetectionWindow(Gtk.Window):
         self._render_detection_list([])
         self._latest_frame_pixbuf = None
         self._scaled_frame_cache = (0, 0, None)
+        self._last_spoken_message = None
+        self._spoken_labels_session.clear()
         self.video_area.queue_draw()
         return False
 
@@ -482,6 +1017,10 @@ class DetectionWindow(Gtk.Window):
             self.worker.stop()
             self.worker.join(timeout=2.0)
             self.worker = None
+
+        if self.speech_client:
+            self.speech_client.stop()
+            self.speech_client = None
 
         if self.runner:
             try:
