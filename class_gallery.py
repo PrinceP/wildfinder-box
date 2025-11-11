@@ -7,12 +7,25 @@ import signal
 import subprocess
 import tempfile
 import threading
+import time
+import wave
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import cv2
 import gi
 import numpy as np
+
+try:
+    import sounddevice as sd
+except ImportError:  # pragma: no cover - optional dependency
+    sd = None  # type: ignore[assignment]
+
+try:
+    from pywhispercpp.model import Model as WhisperModel  # type: ignore
+except ImportError:  # pragma: no cover - optional dependency
+    WhisperModel = None  # type: ignore[assignment]
 
 os.environ.setdefault("XDG_RUNTIME_DIR", "/run/user/1000/")
 os.environ.setdefault("WAYLAND_DISPLAY", "wayland-1")
@@ -95,8 +108,309 @@ SPEECH_GTTS_TLD = os.getenv("WF_SPEECH_GTTTS_TLD", "com")
 SPEECH_GTTS_SLOW = os.getenv("WF_SPEECH_GTTTS_SLOW", "").lower() in {"1", "true", "yes"}
 SPEECH_AUDIO_BACKEND = os.getenv("WF_SPEECH_AUDIO_BACKEND", "stdout")
 SPEECH_ALSA_DEVICE = os.getenv("WF_SPEECH_ALSA_DEVICE")
+SPEECH_INPUT_ALSA_DEVICE = os.getenv("WF_SPEECH_INPUT_ALSA_DEVICE")
+WHISPER_MODEL_PATH = os.getenv("WF_WHISPER_MODEL_PATH")
+WHISPER_MODEL_ID = os.getenv("WF_WHISPER_MODEL_ID", "base.en")
+PRONUNCIATION_PROMPT_WAIT_SECONDS = float(os.getenv("WF_PRONUNCIATION_WAIT_SECONDS", "1"))
+PRONUNCIATION_RECORD_SECONDS = float(os.getenv("WF_PRONUNCIATION_RECORD_SECONDS", "4"))
+PRONUNCIATION_SAMPLE_RATE = int(os.getenv("WF_PRONUNCIATION_SAMPLE_RATE", "16000"))
+PRONUNCIATION_CHANNELS = int(os.getenv("WF_PRONUNCIATION_CHANNELS", "1"))
+MAX_PRONUNCIATION_ATTEMPTS = max(0, int(os.getenv("WF_PRONUNCIATION_MAX_ATTEMPTS", "0")))
+VISIBILITY_GRACE_PERIOD = float(os.getenv("WF_VISIBILITY_GRACE_SECONDS", "1.5"))
+PRONUNCIATION_RETRY_COOLDOWN = float(os.getenv("WF_PRONUNCIATION_RETRY_COOLDOWN", "3.0"))
+SPEECH_PROMPT_IDLE_TIMEOUT = float(os.getenv("WF_SPEECH_PROMPT_IDLE_TIMEOUT", "8.0"))
+
+DEFAULT_AUDIO_OUTPUT_DEVICE_CANDIDATES: List[str] = [
+    "plughw:qcs6490rubikpi3,0",
+    "plughw:qcs6490rubikpi3,1",
+    "hw:qcs6490rubikpi3,0",
+    "hw:qcs6490rubikpi3,1",
+    "sysdefault:CARD=qcs6490rubikpi3",
+    "sysdefault",
+    "default_playback",
+    "default",
+]
+
+DEFAULT_AUDIO_INPUT_DEVICE_CANDIDATES: List[Optional[str]] = [
+    SPEECH_INPUT_ALSA_DEVICE,
+    "plughw:qcs6490rubikpi3,0",
+    "plughw:qcs6490rubikpi3,1",
+    "hw:qcs6490rubikpi3,0",
+    "hw:qcs6490rubikpi3,1",
+    "sysdefault:CARD=qcs6490rubikpi3",
+    "sysdefault",
+    "default",
+    None,
+]
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class AudioRecording:
+    data: np.ndarray
+    sample_rate: int
+
+
+class AudioRecorder:
+    def __init__(
+        self,
+        sample_rate: int,
+        channels: int,
+        device_candidates: Optional[List[Optional[str]]] = None,
+    ):
+        self._sample_rate = max(1, sample_rate)
+        self._channels = max(1, channels)
+        self._arecord_path = shutil.which("arecord")
+        self._device_candidates = self._prepare_device_candidates(
+            device_candidates or DEFAULT_AUDIO_INPUT_DEVICE_CANDIDATES
+        )
+
+    @staticmethod
+    def _prepare_device_candidates(
+        candidates: List[Optional[str]],
+    ) -> List[Optional[str]]:
+        prepared: List[Optional[str]] = []
+        seen: Set[Optional[str]] = set()
+        for candidate in candidates:
+            if candidate is None:
+                normalized = None
+            else:
+                normalized = candidate.strip()
+                if not normalized:
+                    normalized = None
+            if normalized in seen:
+                continue
+            seen.add(normalized)
+            prepared.append(normalized)
+        if None not in seen:
+            prepared.append(None)
+        return prepared
+
+    @property
+    def is_available(self) -> bool:
+        return sd is not None or self._arecord_path is not None
+
+    def record(self, duration: float) -> Optional[AudioRecording]:
+        if duration <= 0:
+            logger.warning("AudioRecorder.record invoked with non-positive duration: %s", duration)
+            return None
+
+        if sd is not None:
+            logger.debug(
+                "Recording audio via sounddevice (duration=%.2fs sample_rate=%s channels=%s)",
+                duration,
+                self._sample_rate,
+                self._channels,
+            )
+            recording = self._record_with_sounddevice(duration)
+            if recording is not None:
+                return recording
+            logger.debug("Falling back to arecord after sounddevice failure.")
+
+        if self._arecord_path:
+            logger.debug(
+                "Recording audio via arecord fallback (duration=%.2fs sample_rate=%s channels=%s)",
+                duration,
+                self._sample_rate,
+                self._channels,
+            )
+            return self._record_with_arecord(duration)
+
+        logger.error("No audio recording backend available (sounddevice or arecord missing).")
+        return None
+
+    def _record_with_sounddevice(self, duration: float) -> Optional[AudioRecording]:
+        frames = max(1, int(round(duration * self._sample_rate)))
+        try:
+            audio = sd.rec(
+                frames,
+                samplerate=self._sample_rate,
+                channels=self._channels,
+                dtype="float32",
+            )
+            sd.wait()
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.exception("Audio recording via sounddevice failed.")
+            return None
+
+        if audio is None:
+            logger.error("sounddevice.rec returned None audio buffer.")
+            return None
+
+        audio_array = np.asarray(audio, dtype=np.float32)
+        audio_flat = np.ascontiguousarray(audio_array.reshape(-1))
+        logger.debug("sounddevice capture successful (frames=%s).", audio_flat.size)
+        return AudioRecording(data=audio_flat, sample_rate=self._sample_rate)
+
+    def _record_with_arecord(self, duration: float) -> Optional[AudioRecording]:
+        for device in self._device_candidates:
+            tmp_file = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+            tmp_path = tmp_file.name
+            tmp_file.close()
+
+            command = [
+                self._arecord_path,
+                "-q",
+                "-d",
+                f"{duration:.2f}",
+                "-f",
+                "S16_LE",
+                "-r",
+                str(self._sample_rate),
+                "-c",
+                str(self._channels),
+            ]
+            if device:
+                command.extend(["-D", device])
+            command.append(tmp_path)
+
+            try:
+                subprocess.run(
+                    command,
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                recording = self._load_wav(tmp_path)
+                if recording is not None:
+                    return recording
+            except subprocess.CalledProcessError as exc:
+                logger.debug(
+                    "arecord failed for device '%s': %s",
+                    device or "default",
+                    exc,
+                )
+            except FileNotFoundError:
+                logger.error("arecord binary not found while attempting audio capture.")
+                break
+            except Exception:  # pylint: disable=broad-exception-caught
+                logger.exception("Unexpected error while recording audio via arecord.")
+            finally:
+                with contextlib.suppress(Exception):
+                    os.unlink(tmp_path)
+
+        logger.error("Unable to capture audio via arecord for any configured device.")
+        return None
+
+    def _load_wav(self, path: str) -> Optional[AudioRecording]:
+        try:
+            with wave.open(path, "rb") as wav_file:
+                sample_width = wav_file.getsampwidth()
+                sample_rate = wav_file.getframerate()
+                channels = wav_file.getnchannels()
+                frames = wav_file.readframes(wav_file.getnframes())
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.exception("Failed to read WAV audio from %s", path)
+            return None
+
+        if sample_width != 2:
+            logger.error("Unsupported WAV sample width (%s bytes). Expected 16-bit audio.", sample_width)
+            return None
+
+        audio = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+        if channels > 1:
+            try:
+                audio = audio.reshape((-1, channels)).mean(axis=1)
+            except Exception:  # pylint: disable=broad-exception-caught
+                logger.exception("Failed to convert multi-channel audio to mono.")
+                return None
+
+        audio = np.ascontiguousarray(audio)
+        return AudioRecording(data=audio, sample_rate=sample_rate)
+
+
+class SpeechRecognitionClient:
+    def __init__(self, model_path: Optional[str], model_id: str):
+        self._model_path = model_path
+        self._model_id = model_id
+        self._model: Optional["WhisperModel"] = None
+        self._lock = threading.Lock()
+
+    @property
+    def is_available(self) -> bool:
+        return WhisperModel is not None
+
+    def ensure_model_loaded(self) -> bool:
+        if not self.is_available:
+            logger.warning("pywhispercpp is not installed; speech recognition disabled.")
+            return False
+
+        with self._lock:
+            if self._model is not None:
+                return True
+
+            model_source: Optional[str]
+            if self._model_path:
+                if not os.path.exists(self._model_path):
+                    logger.error(
+                        "Whisper.cpp model file not found at '%s'. Set WF_WHISPER_MODEL_PATH to a valid ggml file.",
+                        self._model_path,
+                    )
+                    return False
+                model_source = self._model_path
+            else:
+                model_source = self._model_id
+
+            try:
+                logger.info("Loading Whisper.cpp model from '%s'.", model_source)
+                self._model = WhisperModel(
+                    model_source,  # type: ignore[arg-type]
+                    print_progress=False,
+                    print_realtime=False,
+                )
+            except Exception:  # pylint: disable=broad-exception-caught
+                logger.exception("Failed to load Whisper.cpp model '%s'.", model_source)
+                self._model = None
+                return False
+
+        return True
+
+    def transcribe(self, recording: AudioRecording) -> Optional[str]:
+        if recording is None or recording.data.size == 0:
+            logger.warning("SpeechRecognitionClient.transcribe received empty recording.")
+            return None
+
+        if not self.ensure_model_loaded():
+            return None
+
+        model = self._model
+        if model is None:
+            return None
+
+        audio = np.ascontiguousarray(recording.data.astype(np.float32))
+        logger.debug(
+            "Transcribing audio (samples=%s, duration=%.2fs).",
+            audio.size,
+            audio.size / float(recording.sample_rate),
+        )
+        start_time = time.monotonic()
+
+        try:
+            segments = model.transcribe(audio)
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.exception("Whisper.cpp transcription failed.")
+            return None
+
+        elapsed = time.monotonic() - start_time
+        if isinstance(segments, str):
+            text = segments.strip()
+            logger.debug("Whisper transcription completed in %.2fs: %s", elapsed, text)
+            return text
+
+        try:
+            texts = [getattr(segment, "text", "").strip() for segment in segments]
+        except TypeError:
+            logger.warning("Unexpected transcription result type: %s", type(segments).__name__)
+            return None
+
+        combined = " ".join(filter(None, texts))
+        if not combined:
+            logger.warning("Whisper.cpp transcription returned no text.")
+            return None
+
+        logger.debug("Whisper transcription completed in %.2fs: %s", elapsed, combined)
+        return combined
 
 
 def rgb_to_hex(color: Tuple[int, int, int]) -> str:
@@ -217,20 +531,19 @@ class SpeechClient:
         self._thread = threading.Thread(target=self._run, name="SpeechClient", daemon=True)
         self._audio_backend = audio_backend
         self._aplay_path = shutil.which("aplay")
-        self._alsa_devices_to_try: List[str] = (
-            [alsa_device]
-            if alsa_device
-            else [
-                "plughw:qcs6490rubikpi3,0",
-                "plughw:qcs6490rubikpi3,1",
-                "hw:qcs6490rubikpi3,0",
-                "hw:qcs6490rubikpi3,1",
-                "sysdefault:CARD=qcs6490rubikpi3",
-                "sysdefault",
-                "default_playback",
-                "default",
-            ]
-        )
+        self._speaking_event = threading.Event()
+        candidate_outputs: List[str] = []
+        if alsa_device:
+            candidate_outputs.append(alsa_device)
+        candidate_outputs.extend(DEFAULT_AUDIO_OUTPUT_DEVICE_CANDIDATES)
+        seen_outputs: Set[str] = set()
+        self._alsa_devices_to_try = []
+        for candidate in candidate_outputs:
+            normalized = candidate.strip()
+            if not normalized or normalized in seen_outputs:
+                continue
+            seen_outputs.add(normalized)
+            self._alsa_devices_to_try.append(normalized)
         self._aplay_env = self._build_aplay_env()
         self._max_failures = max(1, max_failures)
         self._consecutive_failures = 0
@@ -272,12 +585,15 @@ class SpeechClient:
         while True:
             text = self._queue.get()
             if text is None or self._stop_event.is_set():
+                self._speaking_event.clear()
                 break
 
             if self._disabled:
+                self._speaking_event.clear()
                 continue
 
             handled = False
+            self._speaking_event.set()
             try:
                 handled = self._speak(text)
             except FileNotFoundError:
@@ -287,6 +603,8 @@ class SpeechClient:
                 break
             except Exception:
                 logger.exception("Unexpected error invoking text-to-speech.")
+            finally:
+                self._speaking_event.clear()
 
             if handled:
                 self._consecutive_failures = 0
@@ -628,6 +946,18 @@ class SpeechClient:
         native_socket = os.path.join(runtime_dir, "pulse", "native")
         return os.path.exists(native_socket)
 
+    def wait_until_idle(self, timeout: Optional[float] = None) -> bool:
+        if not self._thread.is_alive():
+            return True
+
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+        while True:
+            if self._queue.empty() and not self._speaking_event.is_set():
+                return True
+            if deadline is not None and time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+
 
 class InferenceWorker(threading.Thread):
     def __init__(
@@ -724,6 +1054,21 @@ class DetectionWindow(Gtk.Window):
         self._last_spoken_message: Optional[str] = None
         self._speech_warning_shown = False
         self._spoken_labels_session: Set[str] = set()
+        self._completed_pronunciation_labels: Set[str] = set()
+        self._pronunciation_thread: Optional[threading.Thread] = None
+        self._pronunciation_cancel_event: Optional[threading.Event] = None
+        self._active_pronunciation_label: Optional[str] = None
+        self._label_last_seen: Dict[str, float] = {}
+        self._label_cooldown_until: Dict[str, float] = {}
+        self._pronunciation_in_progress = False
+        self._pronunciation_feedback: Dict[str, Dict[str, Any]] = {}
+        self._boxes_lock = threading.Lock()
+        self._latest_boxes: List[dict] = []
+        self.audio_recorder = AudioRecorder(
+            sample_rate=PRONUNCIATION_SAMPLE_RATE,
+            channels=PRONUNCIATION_CHANNELS,
+            device_candidates=DEFAULT_AUDIO_INPUT_DEVICE_CANDIDATES,
+        )
         self.info_panel: Optional[Gtk.Box] = None
         self.big_emoji_label: Optional[Gtk.Label] = None
         self._current_top_label: Optional[str] = None
@@ -755,6 +1100,20 @@ class DetectionWindow(Gtk.Window):
                     SPEECH_AUDIO_BACKEND,
                 )
 
+        try:
+            self.speech_recognizer: Optional[SpeechRecognitionClient] = SpeechRecognitionClient(
+                model_path=WHISPER_MODEL_PATH,
+                model_id=WHISPER_MODEL_ID,
+            )
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.exception("Failed to initialize speech recognition client.")
+            self.speech_recognizer = None
+
+        if not self.audio_recorder.is_available:
+            logger.warning("Audio recording backend unavailable; pronunciation exercises disabled.")
+        if not (self.speech_recognizer and self.speech_recognizer.is_available):
+            logger.warning("Whisper.cpp speech recognition unavailable; pronunciation exercises disabled.")
+
         self._build_ui()
         self.connect("size-allocate", self._on_window_size_allocate)
         self._update_big_emoji(None)
@@ -778,7 +1137,7 @@ class DetectionWindow(Gtk.Window):
         title_label.set_halign(Gtk.Align.CENTER)
         title_label.set_valign(Gtk.Align.CENTER)
         title_label.set_use_markup(True)
-        title_label.set_markup("<span size='26000' weight='bold'>THINGTANK BOX</span>")
+        title_label.set_markup("<span size='26000' weight='bold'>ThingTank Box</span>")
         header_box.pack_start(title_label, True, True, 0)
 
         content = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
@@ -824,14 +1183,14 @@ class DetectionWindow(Gtk.Window):
 
         frame_header = Gtk.Label(xalign=0.0)
         frame_header.set_use_markup(True)
-        frame_header.set_markup("<span size='20000' weight='bold'>🖼️ Current Frame</span>")
+        frame_header.set_markup("<span size='20000' weight='bold'>🖼️ Live View</span>")
         info_panel.pack_start(frame_header, False, False, 0)
 
         self.status_label = Gtk.Label(xalign=0.0)
         self.status_label.set_use_markup(True)
         self.status_label.set_line_wrap(True)
         self.status_label.set_markup(
-            "<span size='14000'>🤖 Warming up for a wild discovery...</span>"
+            "<span size='14000'>🤖 Warming up for a new adventure...</span>"
         )
         info_panel.pack_start(self.status_label, False, False, 0)
 
@@ -843,7 +1202,7 @@ class DetectionWindow(Gtk.Window):
 
         detections_header = Gtk.Label(xalign=0.0)
         detections_header.set_use_markup(True)
-        detections_header.set_markup("<span size='18000' weight='bold'>🔍 Detections</span>")
+        detections_header.set_markup("<span size='18000' weight='bold'>🔍 Discoveries</span>")
         info_panel.pack_start(detections_header, False, False, 0)
 
         scroller = Gtk.ScrolledWindow()
@@ -892,6 +1251,11 @@ class DetectionWindow(Gtk.Window):
         self.worker.start()
 
     def _on_inference_result(self, frame_rgb: np.ndarray, boxes: List[dict], inference_time_ms: float):
+        with self._boxes_lock:
+            self._latest_boxes = [dict(box) for box in boxes]
+        self._update_label_last_seen(boxes)
+        self._prune_tracked_labels()
+
         self._latest_frame_pixbuf = numpy_to_pixbuf(frame_rgb)
         self._scaled_frame_cache = (0, 0, None)
         self.video_area.queue_draw()
@@ -901,12 +1265,12 @@ class DetectionWindow(Gtk.Window):
 
         if inference_time_ms:
             self.inference_time_label.set_markup(
-                f"<span size='14000'>⏱️ Inference time: {inference_time_ms:.1f} ms</span>"
+                f"<span size='14000'>⏱️ Response time: {inference_time_ms:.1f} ms</span>"
             )
         else:
             self.inference_time_label.set_markup("")
 
-        self.status_label.set_markup("<span size='14000' color='#2e8b57'>📷 Camera running.</span>")
+        self.status_label.set_markup("<span size='14000' color='#2e8b57'>📷 Ready for the next discovery.</span>")
         return False
 
     def _render_detection_list(self, boxes: List[dict]):
@@ -919,12 +1283,13 @@ class DetectionWindow(Gtk.Window):
             empty_label = Gtk.Label(xalign=0.0)
             empty_label.set_use_markup(True)
             empty_label.set_markup(
-                "<span size='16000' weight='bold' color='#808080'>🪄 No detections yet.</span>"
+                "<span size='16000' weight='bold' color='#808080'>🪄 Nothing spotted yet—hold something up!</span>"
             )
             self.detections_container.pack_start(empty_label, False, False, 0)
         else:
             for idx, box in enumerate(boxes, start=1):
                 label_text = box.get("label", "unknown")
+                normalized_label_text = self._normalize_label(label_text)
                 score = float(box.get("value", 0.0)) * 100.0
                 width = int(box.get("width", 0))
                 height = int(box.get("height", 0))
@@ -936,7 +1301,7 @@ class DetectionWindow(Gtk.Window):
                 emoji = self._emoji_for_label(label_text)
                 markup = (
                     f"<span size='20000' weight='bold' color='{color_hex}'>{emoji} {idx}. {escaped_label}</span>\n"
-                    f"<span size='14000' color='{color_hex}'>{score:.1f}% • {width}x{height} @ ({x_pos}, {y_pos})</span>"
+                    f"<span size='14000' color='{color_hex}'>Confidence {score:.1f}% • {width}×{height} @ ({x_pos}, {y_pos})</span>"
                 )
                 detection_label = Gtk.Label(xalign=0.0)
                 detection_label.set_use_markup(True)
@@ -944,6 +1309,52 @@ class DetectionWindow(Gtk.Window):
                 detection_label.set_justify(Gtk.Justification.LEFT)
                 detection_label.set_line_wrap(True)
                 self.detections_container.pack_start(detection_label, False, False, 0)
+
+                feedback = self._pronunciation_feedback.get(normalized_label_text)
+                if feedback:
+                    status = feedback.get("status")
+                    recognized = feedback.get("recognized") or ""
+                    recognized_markup = GLib.markup_escape_text(recognized)
+                    if status == "success":
+                        message_color = "#2e8b57"
+                        message_markup = (
+                            f"✅ Wonderful! I heard “{recognized_markup}”."
+                            if recognized_markup
+                            else "✅ Wonderful! That sounded perfect."
+                        )
+                    elif status == "retry":
+                        message_color = "#b36b00"
+                        if recognized_markup:
+                            message_markup = (
+                                f"🔁 I caught “{recognized_markup}”. Please show it again and say it clearly."
+                            )
+                        else:
+                            message_markup = "🔁 I couldn't quite hear it. Please show it again and try once more."
+                    elif status == "lost":
+                        message_color = "#cd853f"
+                        message_markup = "👀 I lost sight of it. Hold it up again so we can continue."
+                    elif status == "error":
+                        message_color = "#b22222"
+                        message_markup = "⚠️ I ran into a hiccup. Let's try again soon."
+                    elif status == "listening":
+                        message_color = color_hex
+                        message_markup = "🎙️ Listening now..."
+                    elif status == "prompt":
+                        message_color = color_hex
+                        message_markup = "👂 I'm getting ready to listen."
+                    else:
+                        message_color = color_hex
+                        message_markup = ""
+
+                    if message_markup:
+                        feedback_label = Gtk.Label(xalign=0.0)
+                        feedback_label.set_use_markup(True)
+                        feedback_label.set_markup(
+                            f"<span size='13500' color='{message_color}'>{message_markup}</span>"
+                        )
+                        feedback_label.set_line_wrap(True)
+                        feedback_label.set_justify(Gtk.Justification.LEFT)
+                        self.detections_container.pack_start(feedback_label, False, False, 0)
 
         self.detections_container.show_all()
 
@@ -968,6 +1379,73 @@ class DetectionWindow(Gtk.Window):
         if not key:
             return DEFAULT_DETECTION_EMOJI
         return DETECTION_EMOJIS.get(key, DEFAULT_DETECTION_EMOJI)
+
+    @staticmethod
+    def _normalize_label(label: Optional[str]) -> str:
+        if label is None:
+            return ""
+        return str(label).strip().lower()
+
+    def _update_label_last_seen(self, boxes: List[dict]):
+        now = time.monotonic()
+        for box in boxes:
+            normalized = self._normalize_label(box.get("label"))
+            if normalized:
+                self._label_last_seen[normalized] = now
+
+    def _mark_label_completed(self, normalized_label: str):
+        if not normalized_label:
+            return
+        now = time.monotonic()
+        self._completed_pronunciation_labels.add(normalized_label)
+        self._label_cooldown_until[normalized_label] = now + PRONUNCIATION_RETRY_COOLDOWN
+        self._spoken_labels_session.discard(normalized_label)
+        self._set_pronunciation_feedback(normalized_label, "completed")
+
+    def _prune_tracked_labels(self):
+        now = time.monotonic()
+        # Clean up stale last-seen entries.
+        expiry_window = max(PRONUNCIATION_RETRY_COOLDOWN, VISIBILITY_GRACE_PERIOD) * 4.0
+        for label, last_seen in list(self._label_last_seen.items()):
+            if now - last_seen > expiry_window:
+                self._label_last_seen.pop(label, None)
+
+        for label in list(self._spoken_labels_session):
+            last_seen = self._label_last_seen.get(label)
+            cooldown_until = self._label_cooldown_until.get(label, 0.0)
+            if last_seen is None or (now - last_seen) >= PRONUNCIATION_RETRY_COOLDOWN:
+                if now >= cooldown_until:
+                    self._spoken_labels_session.discard(label)
+
+        for label in list(self._completed_pronunciation_labels):
+            cooldown_until = self._label_cooldown_until.get(label, 0.0)
+            last_seen = self._label_last_seen.get(label)
+            if now >= cooldown_until and (last_seen is None or (now - last_seen) >= PRONUNCIATION_RETRY_COOLDOWN):
+                self._completed_pronunciation_labels.discard(label)
+                self._label_cooldown_until.pop(label, None)
+
+        for label, feedback in list(self._pronunciation_feedback.items()):
+            updated = feedback.get("updated", 0.0)
+            if now - updated > expiry_window:
+                self._pronunciation_feedback.pop(label, None)
+
+    def _show_listening_status(self, label: str):
+        if not self.status_label:
+            return False
+        escaped_label = GLib.markup_escape_text(label)
+        self.status_label.set_markup(
+            f"<span size='14000' color='#1e90ff'>🎙️ Listening for '{escaped_label}' now...</span>"
+        )
+        return False
+
+    def _show_processing_status(self, label: str):
+        if not self.status_label:
+            return False
+        escaped_label = GLib.markup_escape_text(label)
+        self.status_label.set_markup(
+            f"<span size='14000' color='#1e90ff'>🧠 Thinking about how you said '{escaped_label}'...</span>"
+        )
+        return False
 
     def _update_big_emoji(self, label: Optional[str]):
         emoji = self._emoji_for_label(label)
@@ -1043,7 +1521,11 @@ class DetectionWindow(Gtk.Window):
     def _announce_detections(self, boxes: List[dict]):
         if not boxes:
             self._last_spoken_message = None
-            self._spoken_labels_session.clear()
+            if self._pronunciation_in_progress:
+                logger.debug("No detections this frame; keeping current pronunciation active.")
+            else:
+                self._cancel_pronunciation_flow(reset_state=True)
+            self._prune_tracked_labels()
             return
 
         if (
@@ -1061,26 +1543,51 @@ class DetectionWindow(Gtk.Window):
         if not self.speech_client or not self.speech_client.is_active:
             return
 
-        candidate_boxes = [
-            box
-            for box in boxes
-            if box.get("label") and box.get("label") not in self._spoken_labels_session
-        ]
-        if not candidate_boxes:
+        candidate_boxes: List[dict] = []
+        for box in boxes:
+            label_text = box.get("label")
+            normalized = self._normalize_label(label_text)
+            if not normalized:
+                continue
+            if normalized in self._spoken_labels_session:
+                continue
+            if normalized in self._completed_pronunciation_labels:
+                continue
+            candidate_boxes.append(box)
+
+        if not candidate_boxes or self._active_pronunciation_label or self._pronunciation_in_progress:
+            if not candidate_boxes:
+                logger.debug("No new labels eligible for pronunciation.")
             return
 
         top_box = max(candidate_boxes, key=lambda box: float(box.get("value", 0.0)))
-        label = top_box.get("label", "unknown")
+        label = str(top_box.get("label", "")).strip()
+        normalized_label = self._normalize_label(label)
+        if not label or not normalized_label:
+            return
+
         score_percent = max(0, int(round(float(top_box.get("value", 0.0)) * 100.0)))
 
         if score_percent == 0:
             return
 
-        self._spoken_labels_session.add(label)
+        logger.info(
+            "Detected '%s' with confidence %s%% – initiating pronunciation flow.",
+            label,
+            score_percent,
+        )
+        self._spoken_labels_session.add(normalized_label)
         emoji = self._emoji_for_label(label)
         message = f"I can see a {label}!"
         self._last_spoken_message = message
         self.speech_client.speak(message)
+        prompt_message = f"Let's say {label} together. When you're ready, say {label} clearly."
+        self.speech_client.speak(prompt_message)
+
+        escaped_label = GLib.markup_escape_text(label)
+        self.status_label.set_markup(
+            f"<span size='14000' color='#1e90ff'>🗣️ When you're ready, say '{escaped_label}'!</span>"
+        )
 
         if self.speech_client.disable_reason and not self._speech_warning_shown:
             self._speech_warning_shown = True
@@ -1089,6 +1596,346 @@ class DetectionWindow(Gtk.Window):
             self.status_label.set_markup(
                 f"<span size='14000' color='#b8860b'>🔇 Camera running. Speech disabled: {reason}</span>"
             )
+
+        self._start_pronunciation_flow(label, normalized_label, attempt=1)
+
+    def _cancel_pronunciation_flow(self, reset_state: bool = False):
+        self._reset_pronunciation_state(clear_active=reset_state)
+
+    def _start_pronunciation_flow(self, label: str, normalized_label: str, attempt: int):
+        if self._pronunciation_thread and self._pronunciation_thread.is_alive():
+            logger.debug("Pronunciation flow already running for '%s'.", self._active_pronunciation_label)
+            return
+
+        if not self.audio_recorder.is_available:
+            logger.warning("Audio recorder unavailable. Skipping pronunciation exercise for '%s'.", label)
+            self._mark_label_completed(normalized_label)
+            return
+
+        if not self.speech_recognizer or not self.speech_recognizer.is_available:
+            logger.warning("Speech recognizer unavailable. Skipping pronunciation exercise for '%s'.", label)
+            self._mark_label_completed(normalized_label)
+            return
+
+        logger.info(
+            "Starting pronunciation exercise for '%s' (attempt %s, wait=%.1fs, duration=%.1fs)",
+            label,
+            attempt,
+            PRONUNCIATION_PROMPT_WAIT_SECONDS,
+            PRONUNCIATION_RECORD_SECONDS,
+        )
+        self._pronunciation_in_progress = True
+        self._active_pronunciation_label = label
+        self._pronunciation_cancel_event = threading.Event()
+        self._set_pronunciation_feedback(normalized_label, "prompt")
+
+        thread = threading.Thread(
+            target=self._run_pronunciation_exercise,
+            name=f"Pronunciation-{normalized_label}-{attempt}",
+            args=(label, normalized_label, attempt, self._pronunciation_cancel_event),
+            daemon=True,
+        )
+        self._pronunciation_thread = thread
+        thread.start()
+
+    def _run_pronunciation_exercise(
+        self,
+        label: str,
+        normalized_label: str,
+        attempt: int,
+        cancel_event: threading.Event,
+    ):
+        logger.debug("Pronunciation thread started for '%s' (attempt %s).", label, attempt)
+        wait_seconds = max(0.0, PRONUNCIATION_PROMPT_WAIT_SECONDS)
+ 
+        if wait_seconds > 0:
+            logger.debug("Waiting %.1fs before recording '%s'.", wait_seconds, label)
+            slept = 0.0
+            while slept < wait_seconds:
+                if cancel_event.is_set():
+                    logger.debug("Pronunciation thread for '%s' cancelled during wait.", label)
+                    return
+                time.sleep(min(0.1, wait_seconds - slept))
+                slept += min(0.1, wait_seconds - slept)
+ 
+        if cancel_event.is_set():
+            logger.debug("Pronunciation thread for '%s' cancelled before recording.", label)
+            return
+ 
+        if not self._object_currently_visible(normalized_label):
+            logger.info("'%s' no longer visible after wait; aborting pronunciation.", label)
+            GLib.idle_add(
+                self._handle_pronunciation_object_lost,
+                label,
+                normalized_label,
+                attempt,
+                priority=GLib.PRIORITY_DEFAULT,
+            )
+            return
+ 
+        if self.speech_client:
+            if not self.speech_client.wait_until_idle(timeout=SPEECH_PROMPT_IDLE_TIMEOUT):
+                logger.debug(
+                    "Speech prompt still playing for '%s' after %.1fs; proceeding with recording.",
+                    label,
+                    SPEECH_PROMPT_IDLE_TIMEOUT,
+                )
+ 
+        logger.info("Recording pronunciation for '%s' (%.1fs)...", label, PRONUNCIATION_RECORD_SECONDS)
+        self._set_pronunciation_feedback(normalized_label, "listening")
+        GLib.idle_add(
+            self._show_listening_status,
+            label,
+            priority=GLib.PRIORITY_DEFAULT,
+        )
+ 
+        try:
+            if self.speech_recognizer and not self.speech_recognizer.ensure_model_loaded():
+                GLib.idle_add(
+                    self._handle_pronunciation_error,
+                    label,
+                    normalized_label,
+                    attempt,
+                    "Speech recognizer unavailable.",
+                    priority=GLib.PRIORITY_DEFAULT,
+                )
+                logger.info("Speech recognizer unavailable for '%s'.", label)
+                return
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.exception("Failed to prepare speech recognizer.")
+            GLib.idle_add(
+                self._handle_pronunciation_error,
+                label,
+                normalized_label,
+                attempt,
+                "Failed to initialize speech recognizer.",
+                priority=GLib.PRIORITY_DEFAULT,
+            )
+            return
+ 
+        recording = self.audio_recorder.record(PRONUNCIATION_RECORD_SECONDS)
+        if cancel_event.is_set():
+            logger.debug("Pronunciation thread for '%s' cancelled after recording.", label)
+            return
+ 
+        if recording is None:
+            GLib.idle_add(
+                self._handle_pronunciation_error,
+                label,
+                normalized_label,
+                attempt,
+                "Audio recording failed.",
+                priority=GLib.PRIORITY_DEFAULT,
+            )
+            logger.error("Audio recording failed for '%s'.", label)
+            return
+ 
+        logger.info("Captured audio for '%s'. Running Whisper transcription...", label)
+        GLib.idle_add(
+            self._show_processing_status,
+            label,
+            priority=GLib.PRIORITY_DEFAULT,
+        )
+ 
+        transcription: Optional[str] = None
+        if self.speech_recognizer:
+            transcription = self.speech_recognizer.transcribe(recording)
+ 
+        if cancel_event.is_set():
+            logger.debug("Pronunciation thread for '%s' cancelled after transcription.", label)
+            return
+ 
+        logger.info("Scheduling pronunciation result handling for '%s'.", label)
+        GLib.idle_add(
+            self._handle_pronunciation_result,
+            label,
+            normalized_label,
+            attempt,
+            transcription,
+            priority=GLib.PRIORITY_DEFAULT,
+        )
+
+    def _handle_pronunciation_result(
+        self,
+        label: str,
+        normalized_label: str,
+        attempt: int,
+        transcription: Optional[str],
+    ):
+        if self._pronunciation_cancel_event and self._pronunciation_cancel_event.is_set():
+            return False
+
+        recognized = (transcription or "").strip()
+        escaped_label = GLib.markup_escape_text(label)
+
+        if recognized:
+            logger.info("I heard '%s' while practising '%s'.", recognized, label)
+        else:
+            logger.info("I heard silence while practising '%s'.", label)
+
+        if recognized:
+            escaped_transcription = GLib.markup_escape_text(recognized)
+            self.status_label.set_markup(
+                f"<span size='14000' color='#1e90ff'>🎧 I heard: \"{escaped_transcription}\"</span>"
+            )
+        else:
+            self.status_label.set_markup(
+                f"<span size='14000' color='#8b4513'>🤔 I couldn't hear '{escaped_label}' clearly.</span>"
+            )
+
+        if self._label_matches_transcription(normalized_label, recognized):
+            self._on_pronunciation_success(label, normalized_label, recognized)
+        else:
+            self._on_pronunciation_failure(label, normalized_label, attempt, recognized)
+
+        return False
+
+    def _handle_pronunciation_error(
+        self,
+        label: str,
+        normalized_label: str,
+        attempt: int,
+        message: str,
+    ):
+        logger.error("Pronunciation exercise error for '%s': %s", label, message)
+        escaped_message = GLib.markup_escape_text(message)
+        self.status_label.set_markup(
+            f"<span size='14000' color='#b22222'>⚠️ {escaped_message}</span>"
+        )
+        self._mark_label_completed(normalized_label)
+        self._reset_pronunciation_state(clear_active=True)
+        self._set_pronunciation_feedback(normalized_label, "error", message)
+        return False
+
+    def _handle_pronunciation_object_lost(
+        self,
+        label: str,
+        normalized_label: str,
+        attempt: int,
+    ):
+        logger.info("Lost sight of '%s' before pronunciation recording.", label)
+        escaped_label = GLib.markup_escape_text(label)
+        self.status_label.set_markup(
+            f"<span size='14000' color='#cd853f'>👀 I can't see '{escaped_label}' anymore. Please show it to me again.</span>"
+        )
+        if self.speech_client:
+            self.speech_client.speak(f"I can't see the {label} anymore. Please show it to me again when you're ready.")
+        self._mark_label_completed(normalized_label)
+        self._reset_pronunciation_state(clear_active=True)
+        self._set_pronunciation_feedback(normalized_label, "lost")
+        return False
+
+    def _on_pronunciation_success(self, label: str, normalized_label: str, transcription: str):
+        logger.info("Pronunciation for '%s' successful: %s", label, transcription)
+        if self.speech_client:
+            self.speech_client.speak(f"Fantastic! You said {label} perfectly. Great job!")
+        escaped_label = GLib.markup_escape_text(label)
+        self.status_label.set_markup(
+            f"<span size='14000' color='#2e8b57'>🌟 Awesome! You pronounced '{escaped_label}' perfectly.</span>"
+        )
+        self._mark_label_completed(normalized_label)
+        self._reset_pronunciation_state(clear_active=True)
+        self._set_pronunciation_feedback(normalized_label, "success", transcription)
+
+    def _on_pronunciation_failure(
+        self,
+        label: str,
+        normalized_label: str,
+        attempt: int,
+        recognized: str,
+    ):
+        logger.info(
+            "Pronunciation attempt %s for '%s' did not match. Heard: %s",
+            attempt,
+            label,
+            recognized,
+        )
+
+        if not self._object_currently_visible(normalized_label):
+            if self.speech_client:
+                self.speech_client.speak(f"I can't see the {label} anymore. Please show it to me again and we'll try once more soon.")
+            self._mark_label_completed(normalized_label)
+            self._reset_pronunciation_state(clear_active=True)
+            self._set_pronunciation_feedback(normalized_label, "lost")
+            return
+
+        if MAX_PRONUNCIATION_ATTEMPTS and attempt >= MAX_PRONUNCIATION_ATTEMPTS:
+            if self.speech_client:
+                self.speech_client.speak(f"Great effort! Let's show the {label} again later and try once more.")
+            escaped_label = GLib.markup_escape_text(label)
+            self.status_label.set_markup(
+                f"<span size='14000' color='#8b4513'>👏 Great try on '{escaped_label}'! Let's show it again later and try once more.</span>"
+            )
+            self._mark_label_completed(normalized_label)
+            self._reset_pronunciation_state(clear_active=True)
+            self._set_pronunciation_feedback(normalized_label, "retry", recognized)
+            return
+
+        if self.speech_client:
+            if recognized:
+                self.speech_client.speak(
+                    f"I heard '{recognized}'. Please hold up the {label} again and say {label} clearly."
+                )
+            else:
+                self.speech_client.speak(
+                    f"I couldn't hear it that time. Please show me the {label} again and say {label} clearly."
+                )
+        escaped_label = GLib.markup_escape_text(label)
+        self.status_label.set_markup(
+            f"<span size='14000' color='#1e90ff'>🔁 Let's show '{escaped_label}' again and give it another try!</span>"
+        )
+        self._start_pronunciation_flow(label, normalized_label, attempt + 1)
+        self._set_pronunciation_feedback(normalized_label, "retry", recognized)
+
+    def _reset_pronunciation_state(self, clear_active: bool = True):
+        if self._pronunciation_cancel_event and not self._pronunciation_cancel_event.is_set():
+            self._pronunciation_cancel_event.set()
+
+        logger.debug("Resetting pronunciation state (clear_active=%s).", clear_active)
+        if clear_active:
+            self._active_pronunciation_label = None
+            self._pronunciation_thread = None
+            self._pronunciation_cancel_event = None
+
+        self._pronunciation_in_progress = False
+        logger.debug("Pronunciation in-progress flag cleared.")
+
+    def _label_matches_transcription(self, normalized_label: str, transcription: str) -> bool:
+        if not normalized_label:
+            return False
+        if not transcription:
+            return False
+        normalized_transcription = transcription.strip().lower()
+        normalized_transcription = "".join(
+            ch if ch.isalnum() or ch.isspace() else " " for ch in normalized_transcription
+        )
+        if not normalized_transcription:
+            return False
+        words = [word for word in normalized_label.split() if word]
+        return all(word in normalized_transcription for word in words)
+
+    def _object_currently_visible(self, normalized_label: str) -> bool:
+        if not normalized_label:
+            return False
+        now = time.monotonic()
+        last_seen_time = self._label_last_seen.get(normalized_label)
+        if last_seen_time is not None and (now - last_seen_time) <= VISIBILITY_GRACE_PERIOD:
+            logger.debug(
+                "Label '%s' considered visible (last seen %.2fs ago).",
+                normalized_label,
+                now - last_seen_time,
+            )
+            return True
+        with self._boxes_lock:
+            snapshot = list(self._latest_boxes)
+        for box in snapshot:
+            label_text = self._normalize_label(box.get("label"))
+            if label_text == normalized_label:
+                self._label_last_seen[normalized_label] = now
+                logger.debug("Label '%s' currently in frame.", normalized_label)
+                return True
+        logger.debug("Label '%s' not visible right now.", normalized_label)
+        return False
 
     def _on_video_draw(self, widget: Gtk.Widget, cr):
         allocation = widget.get_allocation()
@@ -1153,6 +2000,8 @@ class DetectionWindow(Gtk.Window):
         self._scaled_frame_cache = (0, 0, None)
         self._last_spoken_message = None
         self._spoken_labels_session.clear()
+        self._completed_pronunciation_labels.clear()
+        self._reset_pronunciation_state()
         self.video_area.queue_draw()
         return False
 
@@ -1160,6 +2009,8 @@ class DetectionWindow(Gtk.Window):
         self.safe_quit()
 
     def _shutdown(self):
+        self._reset_pronunciation_state()
+
         if self.worker:
             self.worker.stop()
             self.worker.join(timeout=2.0)
@@ -1175,6 +2026,27 @@ class DetectionWindow(Gtk.Window):
             except Exception:  # pylint: disable=broad-exception-caught
                 logger.debug("Error stopping runner", exc_info=True)
             self.runner = None
+
+    def _set_pronunciation_feedback(
+        self,
+        normalized_label: str,
+        status: str,
+        recognized: Optional[str] = None,
+    ):
+        if not normalized_label:
+            return
+        entry = {
+            "status": status,
+            "recognized": (recognized.strip() if recognized else None),
+            "updated": time.monotonic(),
+        }
+        self._pronunciation_feedback[normalized_label] = entry
+        self._queue_detection_refresh()
+
+    def _queue_detection_refresh(self):
+        with self._boxes_lock:
+            boxes = [dict(box) for box in self._latest_boxes]
+        GLib.idle_add(self._render_detection_list, boxes, priority=GLib.PRIORITY_DEFAULT)
 
 
 def main():
