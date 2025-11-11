@@ -26,7 +26,7 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
 from edge_impulse_linux.image import ImageImpulseRunner
-from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
+from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango
 
 try:
     from gtts import gTTS  # type: ignore
@@ -64,6 +64,30 @@ DETECTION_COLORS: Dict[str, Tuple[int, int, int]] = {
     "tiger": (255, 140, 0),
     "tortoise": (0, 128, 128),
 }
+
+DETECTION_EMOJIS: Dict[str, str] = {
+    "jcb": "🚜",
+    "monkey": "🐒",
+    "bat": "🦇",
+    "bicycle": "🚲",
+    "candle": "🕯️",
+    "car": "🚗",
+    "chair": "🪑",
+    "comb": "💇",
+    "elephant": "🐘",
+    "glass": "🥛",
+    "green ball": "🟢",
+    "guitar": "🎸",
+    "helmet": "⛑️",
+    "kiwi": "🥝",
+    "minion": "🤖",
+    "octopus": "🐙",
+    "slippers": "🥿",
+    "stool": "🪑",
+    "tiger": "🐯",
+    "tortoise": "🐢",
+}
+DEFAULT_DETECTION_EMOJI = "👀"
 
 SPEECH_PROVIDER = os.getenv("WF_SPEECH_PROVIDER", "gtts")
 SPEECH_GTTS_LANG = os.getenv("WF_SPEECH_GTTTS_LANG", "en")
@@ -700,6 +724,11 @@ class DetectionWindow(Gtk.Window):
         self._last_spoken_message: Optional[str] = None
         self._speech_warning_shown = False
         self._spoken_labels_session: Set[str] = set()
+        self.info_panel: Optional[Gtk.Box] = None
+        self.big_emoji_label: Optional[Gtk.Label] = None
+        self._current_top_label: Optional[str] = None
+        self._current_emoji: str = DEFAULT_DETECTION_EMOJI
+        self._current_emoji_point_size: Optional[float] = None
         try:
             self.speech_client: Optional[SpeechClient] = SpeechClient(
                 speed=160,
@@ -727,6 +756,8 @@ class DetectionWindow(Gtk.Window):
                 )
 
         self._build_ui()
+        self.connect("size-allocate", self._on_window_size_allocate)
+        self._update_big_emoji(None)
         self._initialize_runner()
         self._start_inference()
         self._install_signal_handlers()
@@ -780,16 +811,28 @@ class DetectionWindow(Gtk.Window):
         info_panel.set_margin_start(4)
         info_panel.set_margin_end(4)
         content.pack_start(info_panel, False, False, 0)
+        self.info_panel = info_panel
+
+        self.big_emoji_label = Gtk.Label()
+        self.big_emoji_label.set_halign(Gtk.Align.CENTER)
+        self.big_emoji_label.set_valign(Gtk.Align.START)
+        self.big_emoji_label.set_margin_bottom(12)
+        self.big_emoji_label.set_use_markup(False)
+        self.big_emoji_label.set_sensitive(False)
+        info_panel.pack_start(self.big_emoji_label, False, False, 0)
+        self.big_emoji_label.connect("size-allocate", self._on_big_emoji_size_allocate)
 
         frame_header = Gtk.Label(xalign=0.0)
         frame_header.set_use_markup(True)
-        frame_header.set_markup("<span size='20000' weight='bold'>Current Frame</span>")
+        frame_header.set_markup("<span size='20000' weight='bold'>🖼️ Current Frame</span>")
         info_panel.pack_start(frame_header, False, False, 0)
 
         self.status_label = Gtk.Label(xalign=0.0)
         self.status_label.set_use_markup(True)
         self.status_label.set_line_wrap(True)
-        self.status_label.set_markup("<span size='14000'>Initializing model...</span>")
+        self.status_label.set_markup(
+            "<span size='14000'>🤖 Warming up for a wild discovery...</span>"
+        )
         info_panel.pack_start(self.status_label, False, False, 0)
 
         self.inference_time_label = Gtk.Label(xalign=0.0)
@@ -800,7 +843,7 @@ class DetectionWindow(Gtk.Window):
 
         detections_header = Gtk.Label(xalign=0.0)
         detections_header.set_use_markup(True)
-        detections_header.set_markup("<span size='18000' weight='bold'>Detections</span>")
+        detections_header.set_markup("<span size='18000' weight='bold'>🔍 Detections</span>")
         info_panel.pack_start(detections_header, False, False, 0)
 
         scroller = Gtk.ScrolledWindow()
@@ -818,7 +861,9 @@ class DetectionWindow(Gtk.Window):
         if not os.path.exists(MODEL_FILE):
             message = f"Model file not found at {MODEL_FILE}"
             escaped = GLib.markup_escape_text(message)
-            self.status_label.set_markup(f"<span size='14000' color='#b22222'>{escaped}</span>")
+            self.status_label.set_markup(
+                f"<span size='14000' color='#b22222'>🧭 {escaped}</span>"
+            )
             raise FileNotFoundError(message)
 
         self.runner = ImageImpulseRunner(MODEL_FILE)
@@ -829,11 +874,13 @@ class DetectionWindow(Gtk.Window):
             message = f"Failed to initialize model: {exc}"
             logger.exception(message)
             escaped = GLib.markup_escape_text(message)
-            self.status_label.set_markup(f"<span size='14000' color='#b22222'>{escaped}</span>")
+            self.status_label.set_markup(
+                f"<span size='14000' color='#b22222'>😿 {escaped}</span>"
+            )
             raise
 
         self.status_label.set_markup(
-            "<span size='14000' color='#2e8b57'>Model initialized. Starting camera...</span>"
+            "<span size='14000' color='#2e8b57'>🚀 Model ready! Starting camera...</span>"
         )
 
     def _start_inference(self):
@@ -854,22 +901,26 @@ class DetectionWindow(Gtk.Window):
 
         if inference_time_ms:
             self.inference_time_label.set_markup(
-                f"<span size='14000'>Inference time: {inference_time_ms:.1f} ms</span>"
+                f"<span size='14000'>⏱️ Inference time: {inference_time_ms:.1f} ms</span>"
             )
         else:
             self.inference_time_label.set_markup("")
 
-        self.status_label.set_markup("<span size='14000' color='#2e8b57'>Camera running.</span>")
+        self.status_label.set_markup("<span size='14000' color='#2e8b57'>📷 Camera running.</span>")
         return False
 
     def _render_detection_list(self, boxes: List[dict]):
         for child in list(self.detections_container.get_children()):
             self.detections_container.remove(child)
 
+        self._update_big_emoji_from_boxes(boxes)
+
         if not boxes:
             empty_label = Gtk.Label(xalign=0.0)
             empty_label.set_use_markup(True)
-            empty_label.set_markup("<span size='16000' weight='bold' color='#808080'>No detections</span>")
+            empty_label.set_markup(
+                "<span size='16000' weight='bold' color='#808080'>🪄 No detections yet.</span>"
+            )
             self.detections_container.pack_start(empty_label, False, False, 0)
         else:
             for idx, box in enumerate(boxes, start=1):
@@ -881,8 +932,10 @@ class DetectionWindow(Gtk.Window):
                 y_pos = int(box.get("y", 0))
                 color_rgb = DETECTION_COLORS.get(label_text, (0, 255, 0))
                 color_hex = rgb_to_hex(color_rgb)
+                escaped_label = GLib.markup_escape_text(label_text)
+                emoji = self._emoji_for_label(label_text)
                 markup = (
-                    f"<span size='20000' weight='bold' color='{color_hex}'>{idx}. {label_text}</span>\n"
+                    f"<span size='20000' weight='bold' color='{color_hex}'>{emoji} {idx}. {escaped_label}</span>\n"
                     f"<span size='14000' color='{color_hex}'>{score:.1f}% • {width}x{height} @ ({x_pos}, {y_pos})</span>"
                 )
                 detection_label = Gtk.Label(xalign=0.0)
@@ -893,6 +946,99 @@ class DetectionWindow(Gtk.Window):
                 self.detections_container.pack_start(detection_label, False, False, 0)
 
         self.detections_container.show_all()
+
+    def _update_big_emoji_from_boxes(self, boxes: List[dict]):
+        if not boxes:
+            self._current_top_label = None
+            self._update_big_emoji(None)
+            return
+
+        top_box = max(boxes, key=lambda box: float(box.get("value", 0.0)))
+        label = str(top_box.get("label", "")).strip()
+        self._current_top_label = label or None
+        if not label:
+            self._update_big_emoji(None)
+            return
+        self._update_big_emoji(label)
+
+    def _emoji_for_label(self, label: Optional[str]) -> str:
+        if not label:
+            return DEFAULT_DETECTION_EMOJI
+        key = str(label).strip().lower()
+        if not key:
+            return DEFAULT_DETECTION_EMOJI
+        return DETECTION_EMOJIS.get(key, DEFAULT_DETECTION_EMOJI)
+
+    def _update_big_emoji(self, label: Optional[str]):
+        emoji = self._emoji_for_label(label)
+        if emoji != self._current_emoji:
+            self._current_emoji = emoji
+        self._refresh_big_emoji_display()
+
+    def _refresh_big_emoji_display(self, width: Optional[int] = None, height: Optional[int] = None):
+        if not self.big_emoji_label:
+            return
+
+        font_size_pts = self._calculate_big_emoji_point_size(width, height)
+        size_changed = (
+            self._current_emoji_point_size is None
+            or abs(self._current_emoji_point_size - font_size_pts) > 1.0
+        )
+
+        if size_changed:
+            attrs = Pango.AttrList()
+            attrs.insert(Pango.attr_family_new("Sans"))
+            attrs.insert(Pango.attr_size_new_absolute(int(font_size_pts * Pango.SCALE)))
+            self.big_emoji_label.set_attributes(attrs)
+            self._current_emoji_point_size = font_size_pts
+
+        if self.big_emoji_label.get_text() != self._current_emoji:
+            self.big_emoji_label.set_text(self._current_emoji)
+
+    def _calculate_big_emoji_point_size(
+        self, width: Optional[int], height: Optional[int]
+    ) -> float:
+        if width is None or width <= 0 or height is None or height <= 0:
+            if self.big_emoji_label:
+                label_width = self.big_emoji_label.get_allocated_width()
+                label_height = self.big_emoji_label.get_allocated_height()
+                if label_width > 0 and label_height > 0:
+                    width = label_width
+                    height = label_height
+
+        if width is None or width <= 0 or height is None or height <= 0:
+            if self.info_panel:
+                panel_width = self.info_panel.get_allocated_width()
+                panel_height = self.info_panel.get_allocated_height()
+                if panel_width > 0 and panel_height > 0:
+                    width = panel_width
+                    height = panel_height
+
+        if width is None or width <= 0 or height is None or height <= 0:
+            alloc_width = self.get_allocated_width()
+            alloc_height = self.get_allocated_height()
+            if alloc_width > 0 and alloc_height > 0:
+                width = alloc_width
+                height = alloc_height
+            else:
+                current_width, current_height = self.get_size()
+                width = width or current_width
+                height = height or current_height
+
+        if width is None or width <= 0:
+            width = 1
+        if height is None or height <= 0:
+            height = 1
+
+        min_dim = max(1, min(int(width), int(height)))
+        base_size = min_dim * 0.45
+        return max(64.0, min(160.0, base_size))
+
+    def _on_big_emoji_size_allocate(self, _widget, allocation):
+        self._refresh_big_emoji_display(allocation.width, allocation.height)
+
+    def _on_window_size_allocate(self, _widget, allocation):
+        self._refresh_big_emoji_display(allocation.width, allocation.height)
 
     def _announce_detections(self, boxes: List[dict]):
         if not boxes:
@@ -909,7 +1055,7 @@ class DetectionWindow(Gtk.Window):
             reason = GLib.markup_escape_text(self.speech_client.disable_reason)
             logger.warning("Speech disabled: %s", self.speech_client.disable_reason)
             self.status_label.set_markup(
-                f"<span size='14000' color='#b8860b'>Camera running. Speech disabled: {reason}</span>"
+                f"<span size='14000' color='#b8860b'>🔇 Camera running. Speech disabled: {reason}</span>"
             )
 
         if not self.speech_client or not self.speech_client.is_active:
@@ -931,7 +1077,8 @@ class DetectionWindow(Gtk.Window):
             return
 
         self._spoken_labels_session.add(label)
-        message = f"{label} detected at {score_percent} percent."
+        emoji = self._emoji_for_label(label)
+        message = f"I can see a {label}!"
         self._last_spoken_message = message
         self.speech_client.speak(message)
 
@@ -940,7 +1087,7 @@ class DetectionWindow(Gtk.Window):
             reason = GLib.markup_escape_text(self.speech_client.disable_reason)
             logger.warning("Speech disabled: %s", self.speech_client.disable_reason)
             self.status_label.set_markup(
-                f"<span size='14000' color='#b8860b'>Camera running. Speech disabled: {reason}</span>"
+                f"<span size='14000' color='#b8860b'>🔇 Camera running. Speech disabled: {reason}</span>"
             )
 
     def _on_video_draw(self, widget: Gtk.Widget, cr):
@@ -999,7 +1146,7 @@ class DetectionWindow(Gtk.Window):
 
     def _on_error(self, message: str):
         escaped = GLib.markup_escape_text(message)
-        self.status_label.set_markup(f"<span size='14000' color='#b22222'>{escaped}</span>")
+        self.status_label.set_markup(f"<span size='14000' color='#b22222'>⚠️ {escaped}</span>")
         self.inference_time_label.set_markup("")
         self._render_detection_list([])
         self._latest_frame_pixbuf = None
