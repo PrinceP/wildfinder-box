@@ -9,9 +9,11 @@ import tempfile
 import threading
 import time
 import wave
+import weakref
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 
 import cv2
 import gi
@@ -119,7 +121,7 @@ MAX_PRONUNCIATION_ATTEMPTS = max(0, int(os.getenv("WF_PRONUNCIATION_MAX_ATTEMPTS
 VISIBILITY_GRACE_PERIOD = float(os.getenv("WF_VISIBILITY_GRACE_SECONDS", "1.5"))
 PRONUNCIATION_RETRY_COOLDOWN = float(os.getenv("WF_PRONUNCIATION_RETRY_COOLDOWN", "3.0"))
 SPEECH_PROMPT_IDLE_TIMEOUT = float(os.getenv("WF_SPEECH_PROMPT_IDLE_TIMEOUT", "8.0"))
-MAX_DISCOVERY_ENTRIES = max(1, int(os.getenv("WF_DISCOVERY_MAX_ENTRIES", "3")))
+MAX_DISCOVERY_ENTRIES = max(10, int(os.getenv("WF_DISCOVERY_MAX_ENTRIES", "10")))
 
 DEFAULT_AUDIO_OUTPUT_DEVICE_CANDIDATES: List[str] = [
     "plughw:qcs6490rubikpi3,0",
@@ -145,6 +147,23 @@ DEFAULT_AUDIO_INPUT_DEVICE_CANDIDATES: List[Optional[str]] = [
 ]
 
 logger = logging.getLogger(__name__)
+
+
+class GtkLogHandler(logging.Handler):
+    def __init__(self, window: "DetectionWindow"):
+        super().__init__()
+        self._window_ref = weakref.ref(window)
+
+    def emit(self, record: logging.LogRecord):
+        window = self._window_ref()
+        if window is None:
+            return
+        try:
+            message = self.format(record)
+        except Exception:  # pylint: disable=broad-exception-caught
+            logging.getLogger(__name__).exception("Failed to format log record for UI handler.")
+            return
+        GLib.idle_add(window._append_log_message, message, priority=GLib.PRIORITY_DEFAULT)
 
 
 @dataclass
@@ -416,6 +435,17 @@ class SpeechRecognitionClient:
 
 def rgb_to_hex(color: Tuple[int, int, int]) -> str:
     return "#{:02x}{:02x}{:02x}".format(*color)
+
+
+def ensure_legible_rgb(color: Tuple[int, int, int]) -> Tuple[int, int, int]:
+    r, g, b = color
+    luminance = 0.299 * r + 0.587 * g + 0.114 * b
+    if luminance < 110.0:
+        boost = 0.6
+        r = min(255, int(r + (255 - r) * boost))
+        g = min(255, int(g + (255 - g) * boost))
+        b = min(255, int(b + (255 - b) * boost))
+    return (r, g, b)
 
 
 def numpy_to_pixbuf(rgb_frame: np.ndarray) -> GdkPixbuf.Pixbuf:
@@ -1075,6 +1105,14 @@ class DetectionWindow(Gtk.Window):
         self._current_top_label: Optional[str] = None
         self._current_emoji: str = DEFAULT_DETECTION_EMOJI
         self._current_emoji_point_size: Optional[float] = None
+        self.log_buffer: Optional[Gtk.TextBuffer] = None
+        self.log_view: Optional[Gtk.TextView] = None
+        self.log_recent_label: Optional[Gtk.Label] = None
+        self.discovery_summary_label: Optional[Gtk.Label] = None
+        history_capacity = max(MAX_DISCOVERY_ENTRIES, 10) * 2
+        self._discovery_history: Deque[Dict[str, Any]] = deque(maxlen=history_capacity)
+        self._log_buffer_max_lines: int = 500
+        self._ui_log_handler: Optional[GtkLogHandler] = None
         try:
             self.speech_client: Optional[SpeechClient] = SpeechClient(
                 speed=160,
@@ -1118,6 +1156,7 @@ class DetectionWindow(Gtk.Window):
         self._build_ui()
         self.connect("size-allocate", self._on_window_size_allocate)
         self._update_big_emoji(None)
+        self._install_ui_log_handler()
         self._initialize_runner()
         self._start_inference()
         self._install_signal_handlers()
@@ -1164,14 +1203,20 @@ class DetectionWindow(Gtk.Window):
         self.video_area.connect("size-allocate", self._on_video_size_allocate)
         self.aspect_frame.add(self.video_area)
 
-        info_panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
-        info_panel.set_size_request(360, -1)
+        info_panel = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        info_panel.set_size_request(520, -1)
         info_panel.set_margin_top(4)
         info_panel.set_margin_bottom(4)
         info_panel.set_margin_start(4)
         info_panel.set_margin_end(4)
         content.pack_start(info_panel, False, False, 0)
-        self.info_panel = info_panel
+        self.info_panel_container = info_panel
+
+        live_panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        live_panel.set_hexpand(True)
+        live_panel.set_vexpand(True)
+        info_panel.pack_start(live_panel, True, True, 0)
+        self.info_panel = live_panel
 
         self.big_emoji_label = Gtk.Label()
         self.big_emoji_label.set_halign(Gtk.Align.CENTER)
@@ -1179,13 +1224,13 @@ class DetectionWindow(Gtk.Window):
         self.big_emoji_label.set_margin_bottom(12)
         self.big_emoji_label.set_use_markup(False)
         self.big_emoji_label.set_sensitive(False)
-        info_panel.pack_start(self.big_emoji_label, False, False, 0)
+        live_panel.pack_start(self.big_emoji_label, False, False, 0)
         self.big_emoji_label.connect("size-allocate", self._on_big_emoji_size_allocate)
 
         frame_header = Gtk.Label(xalign=0.0)
         frame_header.set_use_markup(True)
         frame_header.set_markup("<span size='20000' weight='bold'>🖼️ Live View</span>")
-        info_panel.pack_start(frame_header, False, False, 0)
+        live_panel.pack_start(frame_header, False, False, 0)
 
         self.status_label = Gtk.Label(xalign=0.0)
         self.status_label.set_use_markup(True)
@@ -1193,30 +1238,59 @@ class DetectionWindow(Gtk.Window):
         self.status_label.set_markup(
             "<span size='14000'>🤖 Warming up for a new adventure...</span>"
         )
-        info_panel.pack_start(self.status_label, False, False, 0)
+        live_panel.pack_start(self.status_label, False, False, 0)
 
         self.inference_time_label = Gtk.Label(xalign=0.0)
         self.inference_time_label.set_use_markup(True)
-        info_panel.pack_start(self.inference_time_label, False, False, 0)
+        live_panel.pack_start(self.inference_time_label, False, False, 0)
 
-        info_panel.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, True, 0)
+        separator = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
+        separator.set_hexpand(False)
+        separator.set_vexpand(True)
+        info_panel.pack_start(separator, False, True, 0)
+
+        discoveries_panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        discoveries_panel.set_hexpand(True)
+        discoveries_panel.set_vexpand(True)
+        info_panel.pack_start(discoveries_panel, True, True, 0)
 
         detections_header = Gtk.Label(xalign=0.0)
         detections_header.set_use_markup(True)
         detections_header.set_markup("<span size='18000' weight='bold'>🔍 Discoveries</span>")
-        info_panel.pack_start(detections_header, False, False, 0)
+        discoveries_panel.pack_start(detections_header, False, False, 0)
+
+        summary_label = Gtk.Label(xalign=0.0)
+        summary_label.set_use_markup(True)
+        summary_label.set_line_wrap(True)
+        summary_label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        summary_label.set_max_width_chars(32)
+        summary_label.set_margin_top(2)
+        summary_label.set_markup(
+            "<span size='14000' color='#555555'>Tip: Hold an item steady in front of the camera so we can discover it together.</span>"
+        )
+        discoveries_panel.pack_start(summary_label, False, False, 0)
+        self.discovery_summary_label = summary_label
+
+        discoveries_split = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL)
+        discoveries_split.set_hexpand(True)
+        discoveries_split.set_vexpand(True)
+        discoveries_split.set_wide_handle(False)
+        discoveries_split.set_margin_top(0)
+        discoveries_split.set_margin_bottom(0)
+        discoveries_panel.pack_start(discoveries_split, True, True, 0)
 
         scroller = Gtk.ScrolledWindow()
         scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         scroller.set_hexpand(True)
         scroller.set_vexpand(True)
-        info_panel.pack_start(scroller, True, True, 0)
+        discoveries_split.add1(scroller)
 
         discoveries_list = Gtk.ListBox()
         discoveries_list.set_selection_mode(Gtk.SelectionMode.NONE)
         discoveries_list.set_hexpand(True)
         discoveries_list.set_vexpand(True)
         discoveries_list.set_activate_on_single_click(False)
+        discoveries_list.set_valign(Gtk.Align.START)
         placeholder = Gtk.Label(xalign=0.0)
         placeholder.set_use_markup(True)
         placeholder.set_markup(
@@ -1229,7 +1303,97 @@ class DetectionWindow(Gtk.Window):
         scroller.add(discoveries_list)
         self.detections_list = discoveries_list
 
+        log_panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        log_panel.set_hexpand(True)
+        log_panel.set_vexpand(True)
+
+        log_header = Gtk.Label(xalign=0.0)
+        log_header.set_use_markup(True)
+        log_header.set_markup("<span size='16000' weight='bold'>📝 Activity Log</span>")
+        log_panel.pack_start(log_header, False, False, 0)
+
+        log_scroller = Gtk.ScrolledWindow()
+        log_scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        log_scroller.set_hexpand(True)
+        log_scroller.set_vexpand(True)
+        log_panel.pack_start(log_scroller, True, True, 0)
+
+        self.log_buffer = Gtk.TextBuffer()
+        log_view = Gtk.TextView.new_with_buffer(self.log_buffer)
+        log_view.set_editable(False)
+        log_view.set_cursor_visible(False)
+        log_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        log_view.set_left_margin(6)
+        log_view.set_right_margin(6)
+        log_view.set_pixels_above_lines(1)
+        log_view.set_pixels_below_lines(1)
+        log_view.set_monospace(False)
+        log_scroller.add(log_view)
+        self.log_view = log_view
+
+        recent_label = Gtk.Label(xalign=0.0)
+        recent_label.set_use_markup(True)
+        recent_label.set_line_wrap(True)
+        recent_label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        recent_label.set_max_width_chars(40)
+        recent_label.set_markup(
+            "<span size='12000' color='#777777'>Recent activity will appear here.</span>"
+        )
+        log_panel.pack_start(recent_label, False, False, 0)
+        self.log_recent_label = recent_label
+
+        discoveries_split.add2(log_panel)
+        discoveries_split.set_position(280)
+
         self.connect("destroy", self._on_destroy)
+
+    def _install_ui_log_handler(self):
+        if self._ui_log_handler is not None:
+            return
+        handler = GtkLogHandler(self)
+        handler.setLevel(logging.INFO)
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s", datefmt="%H:%M:%S")
+        )
+        logging.getLogger().addHandler(handler)
+        self._ui_log_handler = handler
+
+    def _append_log_message(self, message: str):
+        if not self.log_buffer:
+            return False
+
+        end_iter = self.log_buffer.get_end_iter()
+        self.log_buffer.insert(end_iter, message + "\n")
+
+        if self._log_buffer_max_lines > 0:
+            line_count = self.log_buffer.get_line_count()
+            excess = line_count - self._log_buffer_max_lines
+            if excess > 0:
+                start_iter = self.log_buffer.get_start_iter()
+                trim_iter = self.log_buffer.get_iter_at_line(excess)
+                self.log_buffer.delete(start_iter, trim_iter)
+
+        if self.log_view:
+            end_iter = self.log_buffer.get_end_iter()
+            self.log_view.scroll_to_iter(end_iter, 0.0, False, 0.0, 0.0)
+
+        if self.log_recent_label:
+            bounds = self.log_buffer.get_bounds()
+            full_text = self.log_buffer.get_text(bounds[0], bounds[1], False)
+            lines = [line.strip() for line in full_text.splitlines() if line.strip()]
+            if lines:
+                recent_lines = lines[-2:]
+                bullet_lines = [
+                    f"• {GLib.markup_escape_text(line)}" for line in recent_lines
+                ]
+                markup = "<span size='12000' color='#333333'>{}</span>".format(
+                    "\n".join(bullet_lines)
+                )
+            else:
+                markup = "<span size='12000' color='#777777'>Recent activity will appear here.</span>"
+            self.log_recent_label.set_markup(markup)
+
+        return False
 
     def _initialize_runner(self):
         if not os.path.exists(MODEL_FILE):
@@ -1292,11 +1456,20 @@ class DetectionWindow(Gtk.Window):
         if not self.detections_list:
             return
 
+        logger.debug(
+            "Rendering detection list (boxes=%s history=%s feedback=%s)",
+            len(boxes),
+            len(self._discovery_history),
+            len(self._pronunciation_feedback),
+        )
+
         for row in list(self.detections_list.get_children()):
             self.detections_list.remove(row)
 
         display_items: Dict[str, Dict[str, Any]] = {}
-        order: List[str] = []
+        ordered_keys: List[str] = []
+
+        # Current frame detections take priority.
         for idx, box in enumerate(boxes, start=1):
             label_text = box.get("label", "unknown")
             normalized_label_text = self._normalize_label(label_text)
@@ -1304,8 +1477,30 @@ class DetectionWindow(Gtk.Window):
                 "label": label_text,
                 "score": float(box.get("value", 0.0)) * 100.0,
                 "order": idx,
+                "last_seen": time.monotonic(),
             }
-            order.append(normalized_label_text)
+            ordered_keys.append(normalized_label_text)
+
+        # Persistent discovery history for context.
+        for entry in list(self._discovery_history):
+            normalized = entry.get("normalized") or ""
+            if not normalized:
+                continue
+            if normalized in display_items:
+                existing = display_items[normalized]
+                if not existing.get("label"):
+                    existing["label"] = entry.get("label")
+                if existing.get("score") in (None, 0.0):
+                    existing["score"] = entry.get("score")
+                existing["last_seen"] = entry.get("last_seen", existing.get("last_seen"))
+                continue
+            display_items[normalized] = {
+                "label": entry.get("label"),
+                "score": entry.get("score"),
+                "order": len(ordered_keys) + 1,
+                "last_seen": entry.get("last_seen"),
+            }
+            ordered_keys.append(normalized)
 
         for normalized_label_text, feedback in sorted(
             self._pronunciation_feedback.items(), key=lambda item: item[1].get("updated", 0.0), reverse=True
@@ -1315,9 +1510,10 @@ class DetectionWindow(Gtk.Window):
                 display_items[normalized_label_text] = {
                     "label": label_text,
                     "score": None,
-                    "order": len(order) + 1,
+                    "order": len(ordered_keys) + 1,
+                    "last_seen": feedback.get("updated", time.monotonic()),
                 }
-                order.append(normalized_label_text)
+                ordered_keys.append(normalized_label_text)
 
         if not display_items:
             empty_row = Gtk.ListBoxRow()
@@ -1333,25 +1529,41 @@ class DetectionWindow(Gtk.Window):
             empty_box.pack_start(empty_label, False, False, 0)
             empty_row.add(empty_box)
             self.detections_list.add(empty_row)
+            self._update_discovery_summary([])
         else:
-            recent_keys = order[-MAX_DISCOVERY_ENTRIES:]
+            # Sort by recency, favouring current frame entries.
+            def sort_key(key: str):
+                item = display_items.get(key, {})
+                return (
+                    0 if key in ordered_keys[: len(boxes)] else 1,
+                    -float(item.get("last_seen") or 0.0),
+                )
+
+            unique_keys = list(dict.fromkeys(ordered_keys))
+            sorted_keys = sorted(unique_keys, key=sort_key)
+            recent_keys = sorted_keys[:MAX_DISCOVERY_ENTRIES]
             if not recent_keys:
                 self.detections_list.show_all()
+                self._update_discovery_summary([])
                 return
+
+            logger.debug("Discovery entries being displayed: %s", recent_keys)
 
             for normalized_label_text in recent_keys:
                 entry = display_items.get(normalized_label_text, {})
                 label_text = entry.get("label") or normalized_label_text.title()
                 score = entry.get("score")
-                color_rgb = DETECTION_COLORS.get(label_text, (0, 255, 0))
+                raw_color_rgb = DETECTION_COLORS.get(label_text, (0, 255, 0))
+                color_rgb = ensure_legible_rgb(raw_color_rgb)
                 color_hex = rgb_to_hex(color_rgb)
                 escaped_label = GLib.markup_escape_text(label_text)
                 emoji = self._emoji_for_label(label_text)
-                header = f"<span size='19500' weight='bold' color='{color_hex}'>{emoji} {escaped_label}</span>"
+                emoji_markup = f"<span foreground='{color_hex}'>{emoji}</span>"
+                header = f"<span size='19500' weight='bold'>{emoji_markup} {escaped_label}</span>"
                 if score is not None:
-                    subline = f"<span size='12500' color='{color_hex}'>Confidence {score:.0f}%</span>"
+                    subline = f"<span size='12500' foreground='{color_hex}'>Confidence {score:.0f}%</span>"
                 else:
-                    subline = "<span size='12500' color='#808080'>Awaiting detection in view…</span>"
+                    subline = "<span size='12500' foreground='#555555'>Awaiting detection in view…</span>"
                 markup = f"{header}\n{subline}"
 
                 row = Gtk.ListBoxRow()
@@ -1427,6 +1639,7 @@ class DetectionWindow(Gtk.Window):
                 self.detections_list.add(row)
 
         self.detections_list.show_all()
+        self._update_discovery_summary(boxes)
 
     def _update_big_emoji_from_boxes(self, boxes: List[dict]):
         if not boxes:
@@ -1636,10 +1849,13 @@ class DetectionWindow(Gtk.Window):
         if not label or not normalized_label:
             return
 
-        score_percent = max(0, int(round(float(top_box.get("value", 0.0)) * 100.0)))
+        score_value = float(top_box.get("value", 0.0))
+        score_percent = max(0, int(round(score_value * 100.0)))
 
         if score_percent == 0:
             return
+
+        self._record_discovery(label, score_value * 100.0)
 
         logger.info(
             "Detected '%s' with confidence %s%% – initiating pronunciation flow.",
@@ -2072,6 +2288,8 @@ class DetectionWindow(Gtk.Window):
         self._spoken_labels_session.clear()
         self._completed_pronunciation_labels.clear()
         self._reset_pronunciation_state()
+        self._discovery_history.clear()
+        self._update_discovery_summary([])
         self.video_area.queue_draw()
         return False
 
@@ -2097,6 +2315,10 @@ class DetectionWindow(Gtk.Window):
                 logger.debug("Error stopping runner", exc_info=True)
             self.runner = None
 
+        if self._ui_log_handler:
+            logging.getLogger().removeHandler(self._ui_log_handler)
+            self._ui_log_handler = None
+
     def _set_pronunciation_feedback(
         self,
         normalized_label: str,
@@ -2120,6 +2342,81 @@ class DetectionWindow(Gtk.Window):
         with self._boxes_lock:
             boxes = [dict(box) for box in self._latest_boxes]
         GLib.idle_add(self._render_detection_list, boxes, priority=GLib.PRIORITY_DEFAULT)
+
+    def _record_discovery(self, label: str, score_percent: Optional[float] = None):
+        normalized = self._normalize_label(label)
+        if not normalized:
+            return
+
+        logger.debug(
+            "Recording discovery for '%s' (normalized=%s score=%s)",
+            label,
+            normalized,
+            f"{score_percent:.1f}%" if score_percent is not None else "n/a",
+        )
+
+        now = time.monotonic()
+        existing_entry: Optional[Dict[str, Any]] = None
+        for entry in list(self._discovery_history):
+            if entry.get("normalized") == normalized:
+                existing_entry = entry
+                break
+
+        if existing_entry:
+            self._discovery_history.remove(existing_entry)
+            entry = existing_entry
+        else:
+            entry = {"normalized": normalized}
+
+        entry.update(
+            {
+                "label": label,
+                "score": score_percent,
+                "last_seen": now,
+            }
+        )
+        self._discovery_history.appendleft(entry)
+
+        # Refresh UI in case the object leaves the frame immediately.
+        self._queue_detection_refresh()
+
+    def _update_discovery_summary(self, boxes: List[dict]):
+        if not self.discovery_summary_label:
+            return
+
+        if boxes:
+            top_box = max(boxes, key=lambda box: float(box.get("value", 0.0)))
+            label_text = top_box.get("label", "something new")
+            score = float(top_box.get("value", 0.0)) * 100.0
+            emoji = self._emoji_for_label(label_text)
+            escaped_label = GLib.markup_escape_text(str(label_text))
+            summary = (
+                f"<span size='14000' color='#2e8b57'>Most recent discovery: {emoji} "
+                f"{escaped_label} ({score:.0f}% confidence).</span>"
+            )
+        elif self._discovery_history:
+            entry = self._discovery_history[0]
+            label_text = entry.get("label", "something new")
+            score = entry.get("score")
+            emoji = self._emoji_for_label(label_text)
+            escaped_label = GLib.markup_escape_text(str(label_text))
+            if score is not None:
+                summary = (
+                    f"<span size='14000' color='#2e8b57'>Most recent discovery: {emoji} "
+                    f"{escaped_label} ({float(score):.0f}% confidence).</span>"
+                )
+            else:
+                summary = (
+                    f"<span size='14000' color='#2e8b57'>Most recent discovery: {emoji} "
+                    f"{escaped_label}. Keep it in view for more details.</span>"
+                )
+        else:
+            summary = (
+                "<span size='14000' color='#555555'>Tip: Hold an item steady in front of the camera "
+                "and keep the frame bright for the best results.</span>"
+            )
+
+        self.discovery_summary_label.set_markup(summary)
 
 
 def main():
