@@ -119,6 +119,7 @@ MAX_PRONUNCIATION_ATTEMPTS = max(0, int(os.getenv("WF_PRONUNCIATION_MAX_ATTEMPTS
 VISIBILITY_GRACE_PERIOD = float(os.getenv("WF_VISIBILITY_GRACE_SECONDS", "1.5"))
 PRONUNCIATION_RETRY_COOLDOWN = float(os.getenv("WF_PRONUNCIATION_RETRY_COOLDOWN", "3.0"))
 SPEECH_PROMPT_IDLE_TIMEOUT = float(os.getenv("WF_SPEECH_PROMPT_IDLE_TIMEOUT", "8.0"))
+MAX_DISCOVERY_ENTRIES = max(1, int(os.getenv("WF_DISCOVERY_MAX_ENTRIES", "3")))
 
 DEFAULT_AUDIO_OUTPUT_DEVICE_CANDIDATES: List[str] = [
     "plughw:qcs6490rubikpi3,0",
@@ -1211,8 +1212,22 @@ class DetectionWindow(Gtk.Window):
         scroller.set_vexpand(True)
         info_panel.pack_start(scroller, True, True, 0)
 
-        self.detections_container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        scroller.add(self.detections_container)
+        discoveries_list = Gtk.ListBox()
+        discoveries_list.set_selection_mode(Gtk.SelectionMode.NONE)
+        discoveries_list.set_hexpand(True)
+        discoveries_list.set_vexpand(True)
+        discoveries_list.set_activate_on_single_click(False)
+        placeholder = Gtk.Label(xalign=0.0)
+        placeholder.set_use_markup(True)
+        placeholder.set_markup(
+            "<span size='16000' weight='bold' color='#808080'>🪄 Nothing spotted yet—hold something up!</span>"
+        )
+        placeholder.set_line_wrap(True)
+        placeholder.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        placeholder.set_max_width_chars(32)
+        discoveries_list.set_placeholder(placeholder)
+        scroller.add(discoveries_list)
+        self.detections_list = discoveries_list
 
         self.connect("destroy", self._on_destroy)
 
@@ -1274,74 +1289,120 @@ class DetectionWindow(Gtk.Window):
         return False
 
     def _render_detection_list(self, boxes: List[dict]):
-        for child in list(self.detections_container.get_children()):
-            self.detections_container.remove(child)
+        if not self.detections_list:
+            return
 
-        self._update_big_emoji_from_boxes(boxes)
+        for row in list(self.detections_list.get_children()):
+            self.detections_list.remove(row)
 
-        if not boxes:
+        display_items: Dict[str, Dict[str, Any]] = {}
+        order: List[str] = []
+        for idx, box in enumerate(boxes, start=1):
+            label_text = box.get("label", "unknown")
+            normalized_label_text = self._normalize_label(label_text)
+            display_items[normalized_label_text] = {
+                "label": label_text,
+                "score": float(box.get("value", 0.0)) * 100.0,
+                "order": idx,
+            }
+            order.append(normalized_label_text)
+
+        for normalized_label_text, feedback in sorted(
+            self._pronunciation_feedback.items(), key=lambda item: item[1].get("updated", 0.0), reverse=True
+        ):
+            if normalized_label_text not in display_items:
+                label_text = feedback.get("label") or normalized_label_text.title()
+                display_items[normalized_label_text] = {
+                    "label": label_text,
+                    "score": None,
+                    "order": len(order) + 1,
+                }
+                order.append(normalized_label_text)
+
+        if not display_items:
+            empty_row = Gtk.ListBoxRow()
+            empty_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            empty_box.set_border_width(4)
             empty_label = Gtk.Label(xalign=0.0)
             empty_label.set_use_markup(True)
             empty_label.set_markup(
                 "<span size='16000' weight='bold' color='#808080'>🪄 Nothing spotted yet—hold something up!</span>"
             )
-            self.detections_container.pack_start(empty_label, False, False, 0)
+            empty_label.set_line_wrap(True)
+            empty_label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            empty_box.pack_start(empty_label, False, False, 0)
+            empty_row.add(empty_box)
+            self.detections_list.add(empty_row)
         else:
-            for idx, box in enumerate(boxes, start=1):
-                label_text = box.get("label", "unknown")
-                normalized_label_text = self._normalize_label(label_text)
-                score = float(box.get("value", 0.0)) * 100.0
-                width = int(box.get("width", 0))
-                height = int(box.get("height", 0))
-                x_pos = int(box.get("x", 0))
-                y_pos = int(box.get("y", 0))
+            recent_keys = order[-MAX_DISCOVERY_ENTRIES:]
+            if not recent_keys:
+                self.detections_list.show_all()
+                return
+
+            for normalized_label_text in recent_keys:
+                entry = display_items.get(normalized_label_text, {})
+                label_text = entry.get("label") or normalized_label_text.title()
+                score = entry.get("score")
                 color_rgb = DETECTION_COLORS.get(label_text, (0, 255, 0))
                 color_hex = rgb_to_hex(color_rgb)
                 escaped_label = GLib.markup_escape_text(label_text)
                 emoji = self._emoji_for_label(label_text)
-                markup = (
-                    f"<span size='20000' weight='bold' color='{color_hex}'>{emoji} {idx}. {escaped_label}</span>\n"
-                    f"<span size='14000' color='{color_hex}'>Confidence {score:.1f}% • {width}×{height} @ ({x_pos}, {y_pos})</span>"
-                )
+                header = f"<span size='19500' weight='bold' color='{color_hex}'>{emoji} {escaped_label}</span>"
+                if score is not None:
+                    subline = f"<span size='12500' color='{color_hex}'>Confidence {score:.0f}%</span>"
+                else:
+                    subline = "<span size='12500' color='#808080'>Awaiting detection in view…</span>"
+                markup = f"{header}\n{subline}"
+
+                row = Gtk.ListBoxRow()
+                row.set_selectable(False)
+                container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+                container.set_border_width(6)
+                container.set_hexpand(True)
+
                 detection_label = Gtk.Label(xalign=0.0)
                 detection_label.set_use_markup(True)
                 detection_label.set_markup(markup)
                 detection_label.set_justify(Gtk.Justification.LEFT)
                 detection_label.set_line_wrap(True)
-                self.detections_container.pack_start(detection_label, False, False, 0)
+                detection_label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                detection_label.set_max_width_chars(32)
+                detection_label.set_yalign(0.0)
+                detection_label.set_hexpand(True)
+                container.pack_start(detection_label, False, False, 0)
 
                 feedback = self._pronunciation_feedback.get(normalized_label_text)
                 if feedback:
                     status = feedback.get("status")
                     recognized = feedback.get("recognized") or ""
-                    recognized_markup = GLib.markup_escape_text(recognized)
+                    escaped_label = GLib.markup_escape_text(label_text)
                     if status == "success":
                         message_color = "#2e8b57"
                         message_markup = (
-                            f"✅ Wonderful! I heard “{recognized_markup}”."
-                            if recognized_markup
-                            else "✅ Wonderful! That sounded perfect."
+                            f"✅ Nice! Heard \"{escaped_label}\"."
+                            if escaped_label
+                            else "✅ Nice job! Sounded perfect."
                         )
                     elif status == "retry":
                         message_color = "#b36b00"
-                        if recognized_markup:
+                        if escaped_label:
                             message_markup = (
-                                f"🔁 I caught “{recognized_markup}”. Please show it again and say it clearly."
+                                f"🔁 Heard \"{escaped_label}\". Hold it up and try again."
                             )
                         else:
-                            message_markup = "🔁 I couldn't quite hear it. Please show it again and try once more."
+                            message_markup = "🔁 Let's show it again and try once more."
                     elif status == "lost":
                         message_color = "#cd853f"
-                        message_markup = "👀 I lost sight of it. Hold it up again so we can continue."
+                        message_markup = "👀 Show it again so we can continue."
                     elif status == "error":
                         message_color = "#b22222"
-                        message_markup = "⚠️ I ran into a hiccup. Let's try again soon."
+                        message_markup = "⚠️ Something went wrong. Let's try again."
                     elif status == "listening":
                         message_color = color_hex
-                        message_markup = "🎙️ Listening now..."
+                        message_markup = "🎙️ Listening…"
                     elif status == "prompt":
                         message_color = color_hex
-                        message_markup = "👂 I'm getting ready to listen."
+                        message_markup = "👂 Getting ready to listen…"
                     else:
                         message_color = color_hex
                         message_markup = ""
@@ -1350,13 +1411,22 @@ class DetectionWindow(Gtk.Window):
                         feedback_label = Gtk.Label(xalign=0.0)
                         feedback_label.set_use_markup(True)
                         feedback_label.set_markup(
-                            f"<span size='13500' color='{message_color}'>{message_markup}</span>"
+                            f"<span size='12000' color='{message_color}'>{message_markup}</span>"
                         )
                         feedback_label.set_line_wrap(True)
+                        feedback_label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                        feedback_label.set_max_width_chars(32)
                         feedback_label.set_justify(Gtk.Justification.LEFT)
-                        self.detections_container.pack_start(feedback_label, False, False, 0)
+                        feedback_label.set_yalign(0.0)
+                        feedback_label.set_hexpand(True)
+                        container.pack_start(feedback_label, False, False, 0)
 
-        self.detections_container.show_all()
+                container.show_all()
+                row.add(container)
+                row.show_all()
+                self.detections_list.add(row)
+
+        self.detections_list.show_all()
 
     def _update_big_emoji_from_boxes(self, boxes: List[dict]):
         if not boxes:
@@ -1627,7 +1697,7 @@ class DetectionWindow(Gtk.Window):
         self._pronunciation_in_progress = True
         self._active_pronunciation_label = label
         self._pronunciation_cancel_event = threading.Event()
-        self._set_pronunciation_feedback(normalized_label, "prompt")
+        self._set_pronunciation_feedback(normalized_label, "prompt", label=label)
 
         thread = threading.Thread(
             target=self._run_pronunciation_exercise,
@@ -1682,7 +1752,7 @@ class DetectionWindow(Gtk.Window):
                 )
  
         logger.info("Recording pronunciation for '%s' (%.1fs)...", label, PRONUNCIATION_RECORD_SECONDS)
-        self._set_pronunciation_feedback(normalized_label, "listening")
+        self._set_pronunciation_feedback(normalized_label, "listening", label=label)
         GLib.idle_add(
             self._show_listening_status,
             label,
@@ -1804,7 +1874,7 @@ class DetectionWindow(Gtk.Window):
         )
         self._mark_label_completed(normalized_label)
         self._reset_pronunciation_state(clear_active=True)
-        self._set_pronunciation_feedback(normalized_label, "error", message)
+        self._set_pronunciation_feedback(normalized_label, "error", message, label=label)
         return False
 
     def _handle_pronunciation_object_lost(
@@ -1822,7 +1892,7 @@ class DetectionWindow(Gtk.Window):
             self.speech_client.speak(f"I can't see the {label} anymore. Please show it to me again when you're ready.")
         self._mark_label_completed(normalized_label)
         self._reset_pronunciation_state(clear_active=True)
-        self._set_pronunciation_feedback(normalized_label, "lost")
+        self._set_pronunciation_feedback(normalized_label, "lost", label=label)
         return False
 
     def _on_pronunciation_success(self, label: str, normalized_label: str, transcription: str):
@@ -1835,7 +1905,7 @@ class DetectionWindow(Gtk.Window):
         )
         self._mark_label_completed(normalized_label)
         self._reset_pronunciation_state(clear_active=True)
-        self._set_pronunciation_feedback(normalized_label, "success", transcription)
+        self._set_pronunciation_feedback(normalized_label, "success", transcription, label=label)
 
     def _on_pronunciation_failure(
         self,
@@ -1856,7 +1926,7 @@ class DetectionWindow(Gtk.Window):
                 self.speech_client.speak(f"I can't see the {label} anymore. Please show it to me again and we'll try once more soon.")
             self._mark_label_completed(normalized_label)
             self._reset_pronunciation_state(clear_active=True)
-            self._set_pronunciation_feedback(normalized_label, "lost")
+            self._set_pronunciation_feedback(normalized_label, "lost", label=label)
             return
 
         if MAX_PRONUNCIATION_ATTEMPTS and attempt >= MAX_PRONUNCIATION_ATTEMPTS:
@@ -1868,7 +1938,7 @@ class DetectionWindow(Gtk.Window):
             )
             self._mark_label_completed(normalized_label)
             self._reset_pronunciation_state(clear_active=True)
-            self._set_pronunciation_feedback(normalized_label, "retry", recognized)
+            self._set_pronunciation_feedback(normalized_label, "retry", recognized, label=label)
             return
 
         if self.speech_client:
@@ -1885,7 +1955,7 @@ class DetectionWindow(Gtk.Window):
             f"<span size='14000' color='#1e90ff'>🔁 Let's show '{escaped_label}' again and give it another try!</span>"
         )
         self._start_pronunciation_flow(label, normalized_label, attempt + 1)
-        self._set_pronunciation_feedback(normalized_label, "retry", recognized)
+        self._set_pronunciation_feedback(normalized_label, "retry", recognized, label=label)
 
     def _reset_pronunciation_state(self, clear_active: bool = True):
         if self._pronunciation_cancel_event and not self._pronunciation_cancel_event.is_set():
@@ -2032,13 +2102,16 @@ class DetectionWindow(Gtk.Window):
         normalized_label: str,
         status: str,
         recognized: Optional[str] = None,
+        label: Optional[str] = None,
     ):
         if not normalized_label:
             return
+        existing = self._pronunciation_feedback.get(normalized_label, {})
         entry = {
             "status": status,
             "recognized": (recognized.strip() if recognized else None),
             "updated": time.monotonic(),
+            "label": label or existing.get("label"),
         }
         self._pronunciation_feedback[normalized_label] = entry
         self._queue_detection_refresh()
