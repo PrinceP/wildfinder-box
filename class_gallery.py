@@ -1068,7 +1068,7 @@ class InferenceWorker(threading.Thread):
 
 class DetectionWindow(Gtk.Window):
     def __init__(self):
-        super().__init__(title="THINGTANK BOX")
+        super().__init__(title="TotTalk")
         self.set_default_size(1024, 600)
         self.fullscreen()
         self.set_border_width(12)

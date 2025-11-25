@@ -31,6 +31,10 @@ Everything runs locally on a Qualcomm RubikPi 3 so families keep complete contro
 2. TotTalk identifies the object, announces the word, and prompts the child to repeat it.
 3. Whisper-based speech recognition monitors pronunciation, offers retries when needed, and celebrates correct repetitions.
 
+![Demo 1](assets/demo1.png)
+![Demo 2](assets/demo2.png)
+![Demo 3](assets/demo3.png)
+
 ## Highlights
 
 - **Real-world vocabulary:** Builds a personalized dictionary around objects the child already loves.
